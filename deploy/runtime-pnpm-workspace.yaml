@@ -1,0 +1,10 @@
+packages:
+  - .
+
+allowBuilds:
+  '@deepseek-ai/dsh-subprocess-local': true
+  '@google/genai': false
+  koffi: true
+  node-addon-require-builtin: false
+  node-pty: true
+  protobufjs: false

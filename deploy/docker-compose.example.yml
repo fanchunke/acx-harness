@@ -1,0 +1,47 @@
+services:
+  acx-agent-http:
+    image: acx-harness/agent-http:0.1.0
+    restart: unless-stopped
+    environment:
+      ACX_AGENT_HTTP_TOKEN_FILE: /run/secrets/acx_agent_http_token
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:?DEEPSEEK_API_KEY is required}
+    secrets:
+      - acx_agent_http_token
+    volumes:
+      - acx-agent-sessions:/var/lib/dsh
+    networks:
+      - acx-private
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8080/healthz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+
+  go-control-plane:
+    image: your-registry/acx-control-plane:latest
+    environment:
+      ACX_AGENT_HTTP_URL: http://acx-agent-http:8080
+      ACX_AGENT_HTTP_TOKEN_FILE: /run/secrets/acx_agent_http_token
+    secrets:
+      - acx_agent_http_token
+    networks:
+      - acx-private
+    depends_on:
+      acx-agent-http:
+        condition: service_healthy
+
+secrets:
+  acx_agent_http_token:
+    file: ./secrets/acx_agent_http_token
+
+volumes:
+  acx-agent-sessions:
+
+networks:
+  acx-private:
+    internal: true

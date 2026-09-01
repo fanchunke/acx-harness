@@ -1,0 +1,33 @@
+{
+  "name": "@acx/dsh-agent-web-app",
+  "version": "0.1.0",
+  "description": "Installable ACX customer-support Web application for DeepSeek Harness",
+  "type": "module",
+  "exports": {
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "cordis.patch.yml"
+  ],
+  "license": "UNLICENSED",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run tests",
+    "check:package": "publint"
+  },
+  "dependencies": {
+    "@acx/dsh-agent-runtime": "workspace:^",
+    "@deepseek-ai/dsh-session-persistence-sqlite": "0.1.2-alpha.2"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis-plugin-include": "1.0.7",
+    "@types/js-yaml": "^4.0.9",
+    "js-yaml": "^4.2.0"
+  }
+}
