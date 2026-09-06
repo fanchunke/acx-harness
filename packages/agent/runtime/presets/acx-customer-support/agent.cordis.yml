@@ -1,0 +1,4 @@
+- id: acx-agent
+  name: '@acx/dsh-agent-runtime/agent'
+  config:
+    knowledgeSearchEnabled: false

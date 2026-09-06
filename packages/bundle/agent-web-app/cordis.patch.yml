@@ -1,0 +1,32 @@
+# ACX Web policy over the official DSH Web profile. The shared Agent Runtime
+# owns customer-support behavior and presets. This app owns only Web selection
+# and persistence; the official bundle owns browser, gateway, CLI, and WebServer.
+
+- id: session-persistence-jsonl
+  disabled: true
+
+- id: system-prompt
+  config:
+    persona: ''
+
+- id: agent-presets
+  inject: [acxAgentRuntimePresetRoot]
+  config:
+    default: acx-customer-support
+    roots:
+      - path: !!js ctx.acxAgentRuntimePresetRoot.presetRoot
+        trust: system
+    includeShippedRoot: false
+    includeUserRoot: false
+
+- insert:
+    - id: acx-agent-runtime
+      name: '@acx/dsh-agent-runtime'
+
+    - id: acx-agent-runtime-preset-root
+      name: '@acx/dsh-agent-runtime/preset-root'
+
+    - id: acx-agent-web-session-persistence-sqlite
+      name: '@deepseek-ai/dsh-session-persistence-sqlite'
+      config:
+        path: !!js process.env.ACX_AGENT_WEB_DATABASE ?? dshHomePath('acx-agent-web-sessions.db')

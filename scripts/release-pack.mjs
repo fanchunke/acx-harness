@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import {
@@ -10,6 +11,11 @@ import {
   runPnpm,
   sha256File,
 } from './release-lib.mjs'
+import {
+  validatePackedPackageReferences,
+  validateReleasePackageReferences,
+} from './release-package-policy.mjs'
+import { validateDshReleaseCohort } from './release-sync-dsh-overrides.mjs'
 
 const rootManifest = readJson(join(PROJECT_ROOT, 'package.json'))
 const version = requireReleaseVersion(rootManifest.version, 'root package')
@@ -20,12 +26,14 @@ if (tag !== undefined && tag !== `v${version}`) {
 
 const packages = readWorkspacePackages()
 const packagesByName = new Map(packages.map(entry => [entry.manifest.name, entry]))
+validateDshReleaseCohort()
 validatePackages(packages, packagesByName, version)
 
 const gitStatus = readGitValue(['status', '--porcelain'])
-const dirty = gitStatus !== undefined && gitStatus.length > 0
-if (process.env.ACX_RELEASE_REQUIRE_CLEAN === '1' && dirty) {
-  throw new Error('release source tree is dirty')
+const dirty = gitStatus === undefined || gitStatus.length > 0
+if (process.env.ACX_RELEASE_REQUIRE_CLEAN === '1') {
+  if (gitStatus === undefined) throw new Error('cannot verify release source tree status')
+  if (dirty) throw new Error('release source tree is dirty')
 }
 
 const outputDirectory = releaseDirectory(version)
@@ -42,13 +50,20 @@ for (const { directory, manifest } of packages) {
   const path = join(outputDirectory, file)
   runPnpm(['--filter', manifest.name, 'pack', '--out', path])
   if (!existsSync(path)) throw new Error(`pnpm did not create ${path}`)
+  const packedManifest = JSON.parse(execFileSync(
+    'tar', ['-xOf', path, 'package/package.json'], { encoding: 'utf8' },
+  ))
+  if (packedManifest.name !== manifest.name) {
+    throw new Error(`${manifest.name} packed as ${String(packedManifest.name)}`)
+  }
+  validatePackedPackageReferences(packedManifest, packagesByName, version)
   if (typeof manifest.main === 'string' && !existsSync(join(directory, manifest.main))) {
     throw new Error(`${manifest.name} prepack did not create ${manifest.main}`)
   }
   artifacts.push({
     name: manifest.name,
     version,
-    kind: manifest.dsh?.bundle?.patch === undefined ? 'plugin' : 'bundle',
+    kind: releaseKind(manifest),
     file,
     bytes: statSync(path).size,
     sha256: sha256File(path),
@@ -69,7 +84,7 @@ const manifest = {
   profiles: {
     'acx-agent-http': filesFor([
       '@acx/dsh-agent-runtime',
-      '@acx/dsh-agent-http-server',
+      '@acx/dsh-agent-http-ingress',
       '@acx/dsh-agent-http-app',
     ]),
     web: filesFor([
@@ -101,14 +116,18 @@ function filesFor(names) {
   })
 }
 
+function releaseKind(manifest) {
+  if (manifest.dsh?.bundle?.patch !== undefined) return 'bundle'
+  if (manifest.peerDependencies?.['@deepseek-ai/cordis'] !== undefined) return 'plugin'
+  return 'library'
+}
+
 function validatePackages(entries, byName, releaseVersion) {
   if (entries.length === 0) throw new Error('no publishable workspace packages found')
+  validateReleasePackageReferences(entries, byName, releaseVersion)
   for (const { directory, manifest } of entries) {
     if (typeof manifest.name !== 'string' || !manifest.name.startsWith('@acx/dsh-')) {
       throw new Error(`${relative(PROJECT_ROOT, directory)} must use an @acx/dsh-* package name`)
-    }
-    if (manifest.version !== releaseVersion) {
-      throw new Error(`${manifest.name} version ${String(manifest.version)} does not match ${releaseVersion}`)
     }
     if (manifest.dsh?.profile !== undefined) {
       throw new Error(`${manifest.name} is a package and must not declare dsh.profile`)
@@ -124,17 +143,6 @@ function validatePackages(entries, byName, releaseVersion) {
       const files = Array.isArray(manifest.files) ? manifest.files : []
       if (!files.includes(patch.slice(2))) {
         throw new Error(`${manifest.name} files must include ${patch.slice(2)}`)
-      }
-    }
-    for (const section of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
-      for (const [dependency, specifier] of Object.entries(manifest[section] ?? {})) {
-        if (!byName.has(dependency)) continue
-        if (typeof specifier !== 'string'
-          || (!specifier.startsWith('workspace:') && specifier !== releaseVersion)) {
-          throw new Error(
-            `${manifest.name} ${section}.${dependency} must use workspace:* or ${releaseVersion}`,
-          )
-        }
       }
     }
   }

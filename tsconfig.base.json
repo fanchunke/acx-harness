@@ -5,7 +5,12 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "paths": {
-      "@acx/dsh-agent-runtime": ["./packages/core/agent-runtime/src/index.ts"]
+      "@acx/dsh-agent-runtime": ["./packages/agent/runtime/src/index.ts"],
+      "@acx/dsh-agent-runtime/agent": ["./packages/agent/runtime/src/agent.ts"],
+      "@acx/dsh-agent-runtime/backend-http": ["./packages/agent/runtime/src/backend-http.ts"],
+      "@acx/dsh-agent-runtime/invariant": ["./packages/agent/runtime/src/invariant.ts"],
+      "@acx/dsh-agent-runtime/preset-root": ["./packages/agent/runtime/src/preset-root.ts"],
+      "@acx/dsh-agent-http-ingress": ["./packages/transport/agent-http-ingress/src/index.ts"]
     },
     "strict": true,
     "noUncheckedIndexedAccess": true,

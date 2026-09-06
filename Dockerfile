@@ -8,12 +8,9 @@ COPY packages ./packages
 RUN pnpm install --frozen-lockfile
 RUN pnpm build
 RUN mkdir -p /out \
-  && pnpm --filter @acx/dsh-agent-http-server pack --pack-destination /out \
-  && pnpm --filter @acx/dsh-agent-runtime pack --pack-destination /out \
-  && pnpm --filter @acx/dsh-agent-http-app pack --pack-destination /out \
-  && mv /out/acx-dsh-agent-http-server-0.1.0.tgz /out/server.tgz \
-  && mv /out/acx-dsh-agent-runtime-0.1.0.tgz /out/runtime.tgz \
-  && mv /out/acx-dsh-agent-http-app-0.1.0.tgz /out/app.tgz
+  && pnpm --filter @acx/dsh-agent-runtime pack --out /out/runtime.tgz \
+  && pnpm --filter @acx/dsh-agent-http-ingress pack --out /out/ingress.tgz \
+  && pnpm --filter @acx/dsh-agent-http-app pack --out /out/app.tgz
 
 FROM node:24-bookworm-slim AS runtime
 
@@ -23,15 +20,17 @@ WORKDIR /opt/acx-runtime
 RUN corepack enable && corepack prepare pnpm@11.7.0 --activate
 COPY deploy/runtime-package.json ./package.json
 COPY deploy/runtime-pnpm-workspace.yaml ./pnpm-workspace.yaml
-RUN pnpm install --prod
+COPY deploy/runtime-pnpm-lock.yaml ./pnpm-lock.yaml
+RUN pnpm install --prod --frozen-lockfile
 
-COPY --from=build /out/server.tgz /opt/acx-packages/server.tgz
 COPY --from=build /out/runtime.tgz /opt/acx-packages/runtime.tgz
+COPY --from=build /out/ingress.tgz /opt/acx-packages/ingress.tgz
 COPY --from=build /out/app.tgz /opt/acx-packages/app.tgz
+RUN mkdir -p /opt/dsh/profiles/acx-agent-http
+COPY deploy/profile-pnpm-workspace.yaml /opt/dsh/profiles/acx-agent-http/pnpm-workspace.yaml
 RUN pnpm exec dsh plugin --profile acx-agent-http add \
   /opt/acx-packages/runtime.tgz \
-  /opt/acx-packages/server.tgz
-COPY deploy/profile-pnpm-workspace.yaml /opt/dsh/profiles/acx-agent-http/pnpm-workspace.yaml
+  /opt/acx-packages/ingress.tgz
 RUN pnpm exec dsh plugin --profile acx-agent-http add /opt/acx-packages/app.tgz
 
 WORKDIR /opt/dsh/profiles/acx-agent-http

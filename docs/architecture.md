@@ -1,96 +1,79 @@
-# ACX Harness architecture
+# ACX Harness 架构
 
-本文记录 ACX Studio、现有 Python Agent Chat 与 ACX Harness 之间的目标分工。它描述当前代码事实和迁移方向，不把尚未存在的后端接口写成已经可用的能力。
+ACX Harness 在官方 DeepSeek Harness 上增加客服 Agent 行为。它不替换 `dsh-agent-loop`：官方 loop 继续负责模型请求、工具调用、取消和 session log，ACX 插件只通过公开扩展点提供 Persona、Knowledge Search 与 Task SOP 策略。
 
-## 当前参考实现
+## 数据所有权
 
-Go 服务 `acx-studio-server` 已经是租户、App、客户会话和知识库的业务控制面。它从 Bearer JWT 建立 tenant/user context，按租户隔离数据库，持有 App timezone/conversation mode、Persona/模型配置、AgentSession/AgentMessage，并提供 `KnowledgeBaseService.RetrieveChunks`。现有 `ChatAgentService` 自己不运行 Agent，而是加载历史和配置后把请求转发给 Python。
+ACX Go backend 是 tenant、App、Persona、知识库、Task SOP 和业务 action 的权威来源。当前 HTTP 路径在每个用户 turn 的第一个 `agent/pre-step` 读取 App、Persona 和知识范围；一个 turn 内复用同一份不可变上下文，下一个 turn 重新读取。Task SOP catalog 的读取仍待后端接口接入。这样已接入的后台修改会在下一轮生效，同时避免一次回答的多个模型 step 使用不同配置。
 
-Python `agentic_cx` 的 Agent Chat 是无 checkpointer 的执行器。它每次请求通过 `langchain.agents.create_agent` 创建标准循环，把 Task V2 映射成 skill，用 `activate_skill` 和 middleware 控制当前可见工具，并通过 `RetrieveChunks` 做知识检索。`activated_skills` 的持久化仍由 Go/Redis 完成。Task V2、Capability code 和 Credential 当前位于 Python 自己的数据模型中；这不是 Go `Intent + TaskGraph` 的同一套运行时模型。
+模型可见的 Persona、SOP instructions、候选说明和 tool schema 必须通过 DSH 的模型输入与 session log 可重建。服务 token、delegated JWT 和只用于后端授权的 metadata 属于临时请求数据，不能写入模型历史或 sidecar。
 
-因此不能把当前 Go 仓库误认为已经提供了完整 SOP executor，也不能把 Python 的 `exec(code_source)` 原样搬到 TS。删除 Python Agent loop 之前，SOP 的发布模型和 capability 执行协议必须回到 Go/proto 控制面。
-
-## 目标数据所有权
-
-| 数据 | 权威所有者 | TS Harness 的职责 |
-| --- | --- | --- |
-| tenant、App、用户和渠道绑定 | Go | 只使用 Go 已授权的 session identity，不接受模型或浏览器提交 scope ID |
-| 客户会话和产品侧消息投影 | Go | 输出稳定事件给 Go，供产品历史、人工协作和审计使用 |
-| 模型历史、tool call 和运行步骤 | DSH session log | create/resume、模型请求重建、工具事件和 checkpoint |
-| Persona、模型策略、可用 SOP、知识范围 | Go 的版本化 runtime manifest | 在 Agent 发布前解析固定版本并注册 session-scoped prompt/tools |
-| 向量检索 | Go `RetrieveChunks` 及其 runtime facade | 只提交 query 和 opaque session binding，返回证据与 citation |
-| SOP/capability 状态 | Go runtime service；DSH 记录模型可见快照 | 选择、执行和恢复，不运行后台下发的任意 TS/Python 源码 |
-
-Go 的业务 transcript 与 DSH 的模型 session log 可以同时存在，但不能都声称自己能够独立重建模型上下文。目标模式是：Go 管业务绑定和产品投影，DSH 管模型运行历史；Go 不再在每个 turn 向 TS 重发完整模型 history。
-
-## 运行路径
+## 四个发布包
 
 ```text
-browser/channel
-      |
-      v
-Go ChatAgent facade
-  - auth / tenant / app / user
-  - business session and public event projection
-      |
-      | Bearer service credential + opaque sessionId
-      v
-@acx/dsh-agent-http-server
-      |
-      | ctx.acxAgentRuntime.createSetup(...)
-      v
-@acx/dsh-agent-runtime
-      |
-      | future ACX Studio provider
-      +--> versioned runtime manifest
-      +--> knowledge capability
-      +--> SOP capability
-      |
-      v
-DSH Agent + durable session log
+packages/
+  agent/runtime/                    @acx/dsh-agent-runtime
+  transport/agent-http-ingress/     @acx/dsh-agent-http-ingress
+  bundle/agent-http-app/             @acx/dsh-agent-http-app
+  bundle/agent-web-app/              @acx/dsh-agent-web-app
 ```
 
-HTTP create/resume 已经调用共享 setup seam。官方 Web controller 当前只挂载静态 preset；要获得同样的动态绑定，后续 ACX Web activation adapter 必须在官方 `presets.mount(agentCtx, id)` 之后，从 `agentCtx.acxAgentRuntime` 调用同一 setup provider。Web app 不应复制 manifest、knowledge 或 SOP 代码。
+`@acx/dsh-agent-runtime` 是一个内聚的 capability package，并通过多个 Cordis 入口组合不同 scope：
 
-## Go 控制面仍缺少的 runtime API
+- `.`：host service 与 Agent setup；
+- `./backend-http`：对现有 ACX HTTP API 的有界 adapter；
+- `./agent`：Persona、Knowledge Search，以及后续 Task SOP 策略的 agent-scoped contributions；
+- `./preset-root`：Web profile 使用的 preset root；
+- `./invariant`：运行时关系检查。
 
-现有 `IntentService` 是配置 CRUD，`RetrieveChunks` 是原始 KB 检索，`ChatAgentService` 又是执行入口；它们不能替代一个面向 Agent Runtime 的窄接口。下一步应在 `acx-protos` 中 proto-first 定义 `AgentRuntimeService`，由 Go 实现，至少包含：
+Capability Definition、Provider 与 Consumer 在同一个 npm 包中共同演进。它们仍是独立模块和 Cordis effects，但不机械拆成多个发布物；只有出现独立使用者或独立发布节奏时才提取新包。
 
-- 按已授权 session 解析固定版本 runtime manifest；
-- 按 session 和 manifest revision 检索知识，不让模型传 tenant/app/dataset ID；
-- 返回当前有效且已按 time/tag/enablement 过滤的 SOP 候选；
-- 激活 SOP、执行 capability 和请求人工转接的显式命令；
-- capability 输入/输出 schema 与稳定错误码；
-- 不返回解密后的模型或业务凭证。
+HTTP ingress 只依赖 runtime 的公开 host service。两个 app 都是 `dsh.bundle.patch` patch layer：HTTP app 组合 runtime、backend adapter、agent contribution 与 ingress；Web app 只组合 runtime 和 preset。HTTP 与 Web 不互相依赖。
 
-在这个 proto 存在前，TS 只实现 provider seam 和可测试的 domain contract，不虚构一个与 Go 无法对接的 REST API。
+## Agent 行为
 
-## 包边界
+Persona 是每个 App 的当前 Agent 指导，不是独立 capability。Knowledge Search 是始终由 runtime 定义的模型工具，但只有存在可信 backend binding 时才启用。模型只能提交自然语言 query；tenant、App 和知识库 allowlist 来自当前 turn 的可信上下文。
 
-现有包保持不变。后续包使用下面的明确命名：
+Task SOP 不是 workflow graph，也不创建另一套执行循环。每条 SOP 包含：
 
-- `@acx/dsh-agent-runtime-acx-studio`：从 Go `AgentRuntimeService` 解析 session manifest，并注册 runtime setup provider；
-- `@acx/dsh-knowledge`：知识检索 Service Definition；
-- `@acx/dsh-knowledge-acx-studio`：调用 Go runtime knowledge RPC 的 provider；
-- `@acx/dsh-tool-knowledge-search`：只暴露 `query` 的模型工具；
-- `@acx/dsh-sop`：SOP catalog/activation/execution Service Definition；
-- `@acx/dsh-sop-acx-studio`：Go runtime SOP provider；
-- `@acx/dsh-tool-sop`：模型可见的 SOP 发现、激活和执行工具；
-- `@acx/dsh-handoff` 与 `@acx/dsh-tool-handoff`：人工转接状态与模型工具。
+- 稳定 ID 与显示名称；
+- `whenToUse`，用于模型选择何时激活；
+- `instructions`，用于激活后的后续模型 step；
+- enabled、时间和标签等适用条件；
+- 允许的 action descriptors；
+- 可选的 SOP 专属知识范围。
 
-App 包只做 profile 组合，HTTP transport 只做 ingress/turn lifecycle，provider 才调用 Go。HTTP 和 Web 通过 `@acx/dsh-agent-runtime` 的 setup seam 复用同一套动态组合。
+这是 Task SOP 的目标语义：Agent 获得 SOP 发现/激活能力；激活后，runtime 在下一次模型 step 注入该 SOP 的 instructions，并只开放它允许的 action tools。激活状态在新 turn 开始时对当前 catalog 重新校验；已删除、禁用或不再适用的 SOP 不会继续生效。action 必须由受控、强类型的 backend operation 或明确安装的插件执行，TS 不执行配置中保存的任意代码。
 
-## DSH session 事件限制
+当前 runtime 已实现静态 fallback Persona 与 Knowledge Search。Backend Persona 已进入 turn context，但动态 prompt 注入尚未实现，不能宣称 backend Persona 已参与模型回答。Task SOP 仅完成领域类型，backend 暂时返回空 catalog；激活工具、prompt/tool 门控和 action executor 尚未实现，不能作为当前可用能力对外声明。
 
-当前固定的 DSH `0.1.2-alpha.2` 会在恢复时拒绝其构建目录之外的 required `SessionEventMap` 类型，而公开的 `Session.append` 也不能为外部事件写入 `ignorable: true`。因此 ACX 包当前不应依赖自定义 required session event 来恢复 manifest 或 active SOP。
+当前范围不包含 FAQ 路由。以后增加时应作为可选的 Agent routing contribution，不改变 Knowledge Search、Task SOP 或官方 AgentLoop。
 
-模型可见的动态 Persona/SOP/knowledge policy 应通过 `systemPrompt.context` 生成 DSH 已知的 durable `user/message` runtime-context snapshot；authoritative manifest revision 和 active SOP 状态由 Go session runtime service 返回。若未来要让 DSH 独立拥有这些结构化状态，需要先在官方 DSH 补齐外部 required event 的可恢复机制，而不是在 ACX 包里绕过 persistence 校验。
+## HTTP turn 生命周期
 
-## 迁移顺序
+```text
+Go request
+  -> ingress Bearer authentication
+  -> validate tenant/app/user/session binding
+  -> claim or restore the DSH Agent
+  -> runtime resolves current Persona/KB/SOP context
+  -> official DSH AgentLoop runs model/tool steps
+  -> SSE projection
+  -> turn cleanup
+```
 
-1. 在 `acx-protos` 和 Go 中增加 `AgentRuntimeService.ResolveSessionRuntime` 与 session-scoped knowledge RPC。
-2. 实现 `@acx/dsh-agent-runtime-acx-studio`、`@acx/dsh-knowledge`、provider 和 `knowledge_search` tool，完成第一个真实纵向切片。
-3. 让 Go ChatAgent facade 只向 `/v1/agent/turns` 发送当前用户消息并投影 TS 的稳定流事件，不再把 Python 的完整 history/activated state request 当作新协议。
-4. 把 Python Task V2 配置迁入 Go 的版本化 SOP manifest，使用受控 capability RPC 替代动态代码执行。
-5. 实现 SOP activation/execution、handoff 和 richer public stream events。
-6. 增加 ACX Web activation adapter，复用相同 setup provider，并完成 HTTP/Web parity 测试。
+`@acx/dsh-agent-http-ingress` 为每个 `sessionId` 持久绑定 `{ tenantId, appId, userId, channel }`。sidecar 在创建新 DSH session 历史之前写入；恢复时必须完全匹配。SQLite 已有 session 而 sidecar 缺失时 fail closed，不能用当前请求重新认领旧历史。
+
+delegated ACX JWT 通过 `X-ACX-Delegated-Authorization` 只绑定当前 turn，结束或 Agent disposal 时清除。`ACX_AGENT_HTTP_TOKEN` 是独立的 ingress 服务凭证。
+
+## 部署边界
+
+HTTP app 以 DSH profile 启动，没有自定义 executable。容器把 SQLite 和 `<database>.bindings` 放在同一个持久卷。示例使用 private Docker network；这只能限制可达性，不能替代跨主机加密。跨主机或跨不可信网络必须提供 HTTPS 或 mTLS。
+
+Web app 当前缺少可信 tenant/app/user activation adapter，因此不挂载 backend adapter，并显式关闭 Knowledge Search。它用于单独测试官方 UI、preset、静态 Persona 与 AgentLoop。后续 Web adapter 必须调用同一个 runtime setup service，不能复制后端 client、知识检索或 SOP 实现。
+
+## 当前后端适配约束
+
+现阶段不要求 Go 增加统一 Agent API。`./backend-http` 可以在一次 turn resolve 中拼接多个既有 endpoint，并统一负责超时、取消、ProtoJSON 校验和授权。底层 Go protobuf service 名可以保留原样，但不泄漏到公开 npm 包名和领域接口。
+
+只有后端真实提供的字段和操作才能发布为 runtime 能力。完整 Task SOP 至少需要 `whenToUse`、`instructions`、适用条件、action schema 与知识范围；缺少安全 action executor 时，runtime 只能执行对话指导和知识检索，不能把配置条目宣称为可执行操作。

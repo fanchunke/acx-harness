@@ -12,6 +12,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { dump, load } from 'js-yaml'
 import { afterEach, describe, expect, it } from 'vitest'
 
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -19,6 +20,12 @@ const DSH_PACKAGE = resolve(PROJECT_ROOT, 'node_modules/@deepseek-ai/dsh/package
 const DSH_BIN = join(dirname(DSH_PACKAGE), 'lib/bin.js')
 const TOKEN = 'acx-e2e-token-that-is-at-least-32-bytes'
 const SESSION_ID = '0198f0c7-4a7c-7b24-9b6f-3e196d2cb4a1'
+const TURN_BINDING = {
+  tenantId: 'tenant-e2e',
+  appId: '42',
+  userId: 'user-e2e',
+  channel: 'api',
+} as const
 
 interface RunningDsh {
   readonly logs: () => string
@@ -44,8 +51,12 @@ describe('installed ACX profiles', () => {
   it('resumes one SQLite session after a real dsh process restart', async () => {
     const fixture = prepareInstalledProfile()
     const manifest = JSON.parse(readFileSync(fixture.profileManifest, 'utf8')) as {
+      dependencies?: Record<string, string>
       dsh?: { profile?: { patchReload?: string } }
     }
+    expect(manifest.dependencies).toHaveProperty('@acx/dsh-agent-runtime')
+    expect(manifest.dependencies).toHaveProperty('@acx/dsh-agent-http-ingress')
+    expect(manifest.dependencies).toHaveProperty('@acx/dsh-agent-http-app')
     expect(manifest.dsh?.profile?.patchReload).toBe('startup')
 
     const firstPort = await availablePort()
@@ -67,6 +78,17 @@ describe('installed ACX profiles', () => {
     runningProcesses.push(second)
     await waitForHealth(secondPort, second)
 
+    const mismatched = await requestTurn(secondPort, 'restart-e2e-mismatch', {
+      ...TURN_BINDING,
+      appId: '43',
+    })
+    expect(mismatched.response.status, mismatched.body).toBe(409)
+    expect(JSON.parse(mismatched.body)).toEqual({
+      code: 'SESSION_BINDING_MISMATCH',
+      message: 'session is bound to a different ACX identity',
+      requestId: 'restart-e2e-mismatch',
+    })
+
     const secondEvents = await submitTurn(secondPort, 'restart-e2e-2')
     expect(secondEvents).toContain('event: turn.accepted')
     expect(turnId(secondEvents)).toBe(2)
@@ -87,6 +109,7 @@ describe('installed ACX profiles', () => {
     const dump = runDsh(['--profile', 'web', '--dump-config'], {
       DSH_HOME: fixture.home,
     }, fixture.cwd)
+    expect(dump.stdout).toContain("name: '@acx/dsh-agent-runtime'")
     expect(dump.stdout).toContain('@acx/dsh-agent-runtime/preset-root')
     expect(dump.stdout).toContain('default: acx-customer-support')
     expect(dump.stdout).toContain('acx-agent-web-session-persistence-sqlite')
@@ -103,55 +126,51 @@ function prepareInstalledProfile(): {
   temporaryDirectories.push(root)
   const packageDirectory = preparePackageDirectory(root, [
     '@acx/dsh-agent-runtime',
-    '@acx/dsh-agent-http-server',
+    '@acx/dsh-agent-http-ingress',
     '@acx/dsh-agent-http-app',
   ])
   const home = join(root, 'dsh-home')
   const cwd = join(root, 'runtime')
   mkdirSync(cwd)
+  writeAcxRegistryGuard(cwd)
 
   const archives = readdirSync(packageDirectory)
-  const serverArchive = join(
-    packageDirectory,
-    requiredMatch(archives, /^acx-dsh-agent-http-server-.*\.tgz$/u),
-  )
   const runtimeArchive = join(
     packageDirectory,
     requiredMatch(archives, /^acx-dsh-agent-runtime-.*\.tgz$/u),
+  )
+  const ingressArchive = join(
+    packageDirectory,
+    requiredMatch(archives, /^acx-dsh-agent-http-ingress-.*\.tgz$/u),
   )
   const appArchive = join(
     packageDirectory,
     requiredMatch(archives, /^acx-dsh-agent-http-app-.*\.tgz$/u),
   )
 
+  const profileDirectory = join(home, 'profiles', 'acx-agent-http')
+  mkdirSync(profileDirectory, { recursive: true })
+  writeProfileWorkspace(profileDirectory, {
+    '@acx/dsh-agent-http-ingress': `file:${ingressArchive}`,
+    '@acx/dsh-agent-runtime': `file:${runtimeArchive}`,
+  })
+
   runDsh([
-    'plugin', '--profile', 'acx-agent-http', 'add', '--offline',
+    'plugin', '--profile', 'acx-agent-http', 'add',
     runtimeArchive,
-    serverArchive,
+    ingressArchive,
   ], {
     DSH_HOME: home,
   }, cwd)
 
-  const profileDirectory = join(home, 'profiles', 'acx-agent-http')
-  writeFileSync(join(profileDirectory, 'pnpm-workspace.yaml'), [
-    'packages:',
-    '  - .',
-    '',
-    'nodeLinker: hoisted',
-    'autoInstallPeers: false',
-    '',
-    'overrides:',
-    `  '@acx/dsh-agent-http-server': 'file:${yamlSingleQuoted(serverArchive)}'`,
-    `  '@acx/dsh-agent-runtime': 'file:${yamlSingleQuoted(runtimeArchive)}'`,
-    '',
-  ].join('\n'))
-
-  runDsh(['plugin', '--profile', 'acx-agent-http', 'add', '--offline', appArchive], {
+  runDsh(['plugin', '--profile', 'acx-agent-http', 'add', appArchive], {
     DSH_HOME: home,
   }, cwd)
 
   const profileManifest = join(profileDirectory, 'package.json')
   runPnpm(['pkg', 'set', 'dsh.profile.patchReload=startup'], profileDirectory)
+  assertInstalledAcxReferencesAreExact(profileDirectory)
+  assertProfileDshRelease(profileDirectory)
 
   return {
     home,
@@ -175,6 +194,7 @@ function prepareInstalledWebProfile(): {
   const home = join(root, 'dsh-home')
   const cwd = join(root, 'runtime')
   mkdirSync(cwd)
+  writeAcxRegistryGuard(cwd)
 
   const archives = readdirSync(packageDirectory)
   const runtimeArchive = join(
@@ -186,27 +206,25 @@ function prepareInstalledWebProfile(): {
     requiredMatch(archives, /^acx-dsh-agent-web-app-.*\.tgz$/u),
   )
 
-  runDsh(['plugin', '--profile', 'web', 'add', '--offline', runtimeArchive], {
-    DSH_HOME: home,
-  }, cwd)
-
   const profileDirectory = join(home, 'profiles', 'web')
-  writeFileSync(join(profileDirectory, 'pnpm-workspace.yaml'), [
-    'packages:',
-    '  - .',
-    '',
-    'nodeLinker: hoisted',
-    'autoInstallPeers: false',
-    '',
-    'overrides:',
-    `  '@acx/dsh-agent-runtime': 'file:${yamlSingleQuoted(runtimeArchive)}'`,
-    '',
-  ].join('\n'))
+  mkdirSync(profileDirectory, { recursive: true })
+  writeProfileWorkspace(profileDirectory, {
+    '@acx/dsh-agent-runtime': `file:${runtimeArchive}`,
+  })
 
-  runDsh(['plugin', '--profile', 'web', 'add', '--offline', appArchive], {
+  runDsh([
+    'plugin', '--profile', 'web', 'add',
+    runtimeArchive,
+  ], {
     DSH_HOME: home,
   }, cwd)
 
+  runDsh(['plugin', '--profile', 'web', 'add', appArchive], {
+    DSH_HOME: home,
+  }, cwd)
+
+  assertInstalledAcxReferencesAreExact(profileDirectory)
+  assertProfileDshRelease(profileDirectory)
   return {
     home,
     cwd,
@@ -243,7 +261,10 @@ function startDsh(home: string, database: string, port: number, cwd: string): Ru
     '--database', database,
   ], {
     cwd,
-    env: runtimeEnvironment({ DSH_HOME: home }),
+    env: runtimeEnvironment({
+      DSH_HOME: home,
+      ACX_BACKEND_BASE_URL: 'http://127.0.0.1:9',
+    }),
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let output = ''
@@ -264,18 +285,39 @@ function startDsh(home: string, database: string, port: number, cwd: string): Ru
 }
 
 async function submitTurn(port: number, requestId: string): Promise<string> {
+  const { body, response } = await requestTurn(port, requestId, TURN_BINDING)
+  expect(response.status, body).toBe(200)
+  return body
+}
+
+async function requestTurn(
+  port: number,
+  requestId: string,
+  binding: {
+    readonly tenantId: string
+    readonly appId: string
+    readonly userId: string
+    readonly channel: string
+  },
+): Promise<{ readonly response: Response; readonly body: string }> {
   const response = await fetch(`http://127.0.0.1:${port}/v1/agent/turns`, {
     method: 'POST',
     headers: {
       accept: 'text/event-stream',
       authorization: `Bearer ${TOKEN}`,
       'content-type': 'application/json',
+      'x-acx-delegated-authorization': 'Bearer delegated-e2e-jwt',
     },
-    body: JSON.stringify({ requestId, sessionId: SESSION_ID, message: 'hello' }),
+    body: JSON.stringify({
+      requestId,
+      sessionId: SESSION_ID,
+      ...binding,
+      metadata: {},
+      message: 'hello',
+    }),
   })
   const body = await response.text()
-  expect(response.status, body).toBe(200)
-  return body
+  return { response, body }
 }
 
 function turnId(events: string): number {
@@ -324,13 +366,19 @@ function runDsh(
   environment: Record<string, string>,
   cwd: string,
 ): CommandOutput {
-  return runNode([DSH_BIN, ...args], cwd, environment)
+  return runNode([DSH_BIN, ...args], cwd, {
+    NPM_CONFIG_USERCONFIG: join(cwd, '.npmrc'),
+    ...environment,
+  })
 }
 
 function runPnpm(args: readonly string[], cwd: string): void {
   const pnpmEntry = process.env.npm_execpath
-  if (pnpmEntry === undefined) throw new Error('npm_execpath is required to run pnpm fixtures')
-  runNode([pnpmEntry, ...args], cwd)
+  if (pnpmEntry !== undefined) {
+    runNode([pnpmEntry, ...args], cwd)
+    return
+  }
+  runProcess('pnpm', args, cwd)
 }
 
 function runNode(
@@ -338,14 +386,23 @@ function runNode(
   cwd: string,
   environment: Record<string, string> = {},
 ): CommandOutput {
-  const result = spawnSync(process.execPath, args, {
+  return runProcess(process.execPath, args, cwd, environment)
+}
+
+function runProcess(
+  executable: string,
+  args: readonly string[],
+  cwd: string,
+  environment: Record<string, string> = {},
+): CommandOutput {
+  const result = spawnSync(executable, args, {
     cwd,
     env: runtimeEnvironment(environment),
     encoding: 'utf8',
   })
   if (result.status !== 0) {
     throw new Error([
-      `command failed (${String(result.status)}): node ${args.join(' ')}`,
+      `command failed (${String(result.status)}): ${executable} ${args.join(' ')}`,
       result.stdout,
       result.stderr,
     ].filter(Boolean).join('\n'))
@@ -386,6 +443,83 @@ function requiredMatch(values: readonly string[], pattern: RegExp): string {
   return value
 }
 
-function yamlSingleQuoted(value: string): string {
-  return value.replaceAll("'", "''")
+function writeAcxRegistryGuard(directory: string): void {
+  writeFileSync(join(directory, '.npmrc'), [
+    '@acx:registry=http://127.0.0.1:9/',
+    'fetch-retries=0',
+    '',
+  ].join('\n'))
+}
+
+function writeProfileWorkspace(
+  profileDirectory: string,
+  acxOverrides: Readonly<Record<string, string>>,
+): void {
+  const template = load(readFileSync(
+    resolve(PROJECT_ROOT, 'deploy/profile-pnpm-workspace.yaml'),
+    'utf8',
+  )) as {
+    packages: string[]
+    nodeLinker: string
+    autoInstallPeers: boolean
+    overrides: Record<string, string>
+    allowBuilds: Record<string, boolean>
+  }
+  const dshOverrides = Object.fromEntries(Object.entries(template.overrides)
+    .filter(([name]) => name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')))
+  writeFileSync(join(profileDirectory, 'pnpm-workspace.yaml'), dump({
+    ...template,
+    overrides: { ...acxOverrides, ...dshOverrides },
+  }, {
+    lineWidth: -1,
+    noRefs: true,
+    quotingType: "'",
+  }))
+}
+
+function assertInstalledAcxReferencesAreExact(profileDirectory: string): void {
+  const scopeDirectory = join(profileDirectory, 'node_modules', '@acx')
+  for (const packageDirectory of readdirSync(scopeDirectory)) {
+    const manifest = JSON.parse(readFileSync(
+      join(scopeDirectory, packageDirectory, 'package.json'),
+      'utf8',
+    )) as {
+      name?: string
+      version?: string
+      dependencies?: Record<string, string>
+      optionalDependencies?: Record<string, string>
+      peerDependencies?: Record<string, string>
+    }
+    for (const section of ['dependencies', 'optionalDependencies', 'peerDependencies'] as const) {
+      for (const [dependency, specifier] of Object.entries(manifest[section] ?? {})) {
+        if (!dependency.startsWith('@acx/')) continue
+        expect(specifier, `${String(manifest.name)} ${section}.${dependency}`).toBe(manifest.version)
+      }
+    }
+  }
+}
+
+function assertProfileDshRelease(profileDirectory: string): void {
+  const runtimeManifest = JSON.parse(readFileSync(
+    resolve(PROJECT_ROOT, 'deploy/runtime-package.json'),
+    'utf8',
+  )) as { dependencies?: Record<string, string> }
+  const expectedVersion = runtimeManifest.dependencies?.['@deepseek-ai/dsh']
+  if (expectedVersion === undefined) throw new Error('container runtime DSH version is missing')
+  const lock = load(readFileSync(join(profileDirectory, 'pnpm-lock.yaml'), 'utf8')) as {
+    packages?: Record<string, unknown>
+    snapshots?: Record<string, unknown>
+  }
+  const keys = [...Object.keys(lock.packages ?? {}), ...Object.keys(lock.snapshots ?? {})]
+  const versions = keys.flatMap((key) => {
+    const separator = key.indexOf('@', 1)
+    if (separator <= 0) return []
+    const name = key.slice(0, separator)
+    if (name !== '@deepseek-ai/dsh' && !name.startsWith('@deepseek-ai/dsh-')) return []
+    return [{ name, version: key.slice(separator + 1).split('(', 1)[0] ?? '' }]
+  })
+  expect(versions.length).toBeGreaterThan(0)
+  for (const entry of versions) {
+    expect(entry.version, `profile lock ${entry.name}`).toBe(expectedVersion)
+  }
 }
