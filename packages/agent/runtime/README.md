@@ -41,7 +41,7 @@ Only a successful final tool result commits the response. The HTTP ingress publi
 
 ## Known limitations
 
-These additions have not yet undergone runtime tests or live integration. Real Task catalog integration, action executors, per-App model routing, and channel authorization bridging remain pending. The Web bundle remains standalone until it supplies a trusted tenant/App binding and delegated backend authorization.
+These additions have not yet undergone runtime tests or live integration. Real Task catalog integration, action executors, per-App model routing, and channel authorization bridging remain pending. The Web bundle remains standalone until it supplies a trusted tenant/App binding and delegated backend authorization. See the [architecture](../../../docs/architecture.md) for the current runtime, transport, and integration boundaries.
 
 The generated client contains only `AppService.GetApp`, `PersonaService.GetPersona`, `KnowledgeBaseService.ListDatasets`, and `KnowledgeBaseService.RetrieveChunks`. Regenerate it from the authoritative `acx-protos` repository instead of editing `src/generated`:
 

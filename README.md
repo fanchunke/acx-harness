@@ -25,15 +25,19 @@ ACX Harness 是构建在 DeepSeek Harness 之上的 Agentic Customer Experience 
 
 当前 HTTP ingress 在用户消息被认领时绑定精确 turn；runtime 在首个模型请求前的 `system-prompt/assemble` 中通过 ACX Studio 原生 gRPC 读取 App、Persona 和知识范围，并注入动态 Persona。同一个 turn 内使用固定结果，下一个 turn 重新读取。Task SOP catalog 的后端读取尚未接入。
 
-启用知识能力时，`knowledge_search` 登记本轮稳定引用，`finalize_response` 校验模型已见的证据、正文引用和回答类型。HTTP 在最终工具成功、会话 flush 完成后发布完整答案、引用和 usage；不直接发布模型原始 chunk。动态 Persona、最终回答和部分生命周期代码已补齐，运行测试与真实联调尚未执行。
+启用知识能力时，`knowledge_search` 登记本轮稳定引用，`finalize_response` 校验模型已见的证据、正文引用和回答类型。HTTP 在最终工具成功、会话 flush 完成后发布完整答案、引用和 usage；不直接发布模型原始 chunk。动态 Persona、最终回答和部分生命周期代码已补齐，运行测试与真实联调尚未执行，具体边界见[架构说明](docs/architecture.md)。
 
 只读 Task SOP 已实现发现、激活、切换和退出：成功工具结果提交后，在下一次模型请求注入 instructions，收紧知识范围并限制为五个只读工具。新 turn 重新校验选择，切换要求重新获取知识证据；所有 step 仍由官方 DSH AgentLoop 驱动。现有 gRPC backend 仍返回空 catalog，真实任务数据、适用条件和业务 action 尚未接入，详见 [Task SOP 边界](docs/task-sop.md)。
 
 当前不包含 FAQ 路由。外部业务 action 必须通过受控、强类型的 backend operation 或已安装插件执行；runtime 不执行后端保存的任意代码。
 
-## 当前开发范围
+## 开发范围与实现说明
 
 目标是逐步以 TS runtime 替代 Python chat agent 的整体编排，迁移期间保留旧系统。当前只开发本仓库的 TS runtime、ingress 和 bundle，不修改原始 Go 项目或 `acx-protos`。先完善 App Persona、知识检索、带引用的最终回答和只读 SOP；Go 调用与产品适配需求留到后续评估。FAQ、真实 Task catalog/action 与转人工仍是后续能力。
+
+- [架构说明](docs/architecture.md)：包职责、Agent 行为和 HTTP 生命周期。
+- [gRPC 适配](docs/grpc-adapter.md)：四个 RPC 的映射、授权边界和生成基线。
+- [只读 Task SOP](docs/task-sop.md)：任务选择、工具权限、知识范围及尚未接入的能力。
 
 ## 开发
 

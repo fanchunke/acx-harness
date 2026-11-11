@@ -51,7 +51,7 @@ X-ACX-Delegated-Authorization: Bearer <current ACX JWT>
 
 当前协议将服务级 token 和 delegated JWT 分开：前者授权可信客户端调用 TS ingress，后者作为每 turn 身份通过 gRPC metadata 传给 ACX Studio。没有设置 `ACX_STUDIO_GRPC_TARGET` 时 bundle 仍可单独运行，用于验证静态 Persona 和基础 Agent 生命周期。
 
-当前已实现动态 Persona、Knowledge Search、最终回答和只读 SOP 工具；实际模型输入沿用 DSH 的 `request/header` 记录。设置 backend 时 bundle 同时开启 `knowledgeSearchEnabled` 与 `taskSopEnabled`，未设置时两者关闭。gRPC adapter 仍返回空任务目录，工具接入不表示已有真实业务任务可选。SOP 指令、知识范围和工具门控已编写，条件与 action executor 后续实现，详见 [Task SOP](../../../docs/task-sop.md)。新增行为尚未运行测试或真实联调。
+当前已实现动态 Persona、Knowledge Search、最终回答和只读 SOP 工具；实际模型输入沿用 DSH 的 `request/header` 记录。设置 backend 时 bundle 同时开启 `knowledgeSearchEnabled` 与 `taskSopEnabled`，未设置时两者关闭。gRPC adapter 仍返回空任务目录，工具接入不表示已有真实业务任务可选。SOP 指令、知识范围和工具门控已编写，条件与 action executor 后续实现，详见 [Task SOP](../../../docs/task-sop.md)。新增行为尚未运行测试或真实联调，当前接入边界见[架构说明](../../../docs/architecture.md)。
 
 当前示例假定 Go 与 TS 位于同一个 private container network。跨主机或跨不可信网络部署时，必须由基础设施增加 HTTPS 或 mTLS。
 
