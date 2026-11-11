@@ -26,7 +26,7 @@ import {
   SessionBindingStoreMismatchError,
   type SessionBindingStore,
 } from './binding-store.js'
-import { JsonBodyError, readJsonRequestBody } from './body.js'
+import { DEFAULT_BODY_READ_TIMEOUT_MS, JsonBodyError, readJsonRequestBody } from './body.js'
 import {
   MAX_TURN_METADATA_ENTRIES,
   MAX_TURN_METADATA_KEY_BYTES,
@@ -48,6 +48,8 @@ import { createSafeSseWriter } from './sse.js'
 import {
   TurnCoordinator,
   type SseWriter,
+  type ToolProgress,
+  type TurnFailureSnapshot,
   type TurnStreamEvent,
 } from './turn-coordinator.js'
 
@@ -77,6 +79,8 @@ export type {
   SessionBindingStore,
   SessionLease,
   TurnRequest,
+  ToolProgress,
+  TurnFailureSnapshot,
   TurnStreamEvent,
 }
 
@@ -119,6 +123,18 @@ export interface Config {
   cwd: string
   /** Maximum accepted JSON body size in bytes. */
   maxBodyBytes?: number
+  /** Absolute deadline for receiving the JSON body, before acquiring a session. */
+  bodyReadTimeoutMs?: number
+  /** Cooperative whole-turn deadline. */
+  turnTimeoutMs?: number
+  /** Interval for SSE comment heartbeats; zero disables them. */
+  heartbeatIntervalMs?: number
+  /** Maximum time this ingress waits for shutdown, including persistence. */
+  shutdownTimeoutMs?: number
+  /** Maximum number of cached Agents; active Agents are never evicted. */
+  maxCachedSessions?: number
+  /** Idle time before a flushed Agent can be evicted. */
+  idleTimeoutMs?: number
 }
 
 /** Schemastery validation for profile configuration. */
@@ -127,6 +143,12 @@ export const Config: z<Config> = z.object({
   credentialRef: z.string().default(DEFAULT_CREDENTIAL_REF),
   cwd: z.string().required(),
   maxBodyBytes: z.natural().min(1).default(DEFAULT_MAX_BODY_BYTES),
+  bodyReadTimeoutMs: z.natural().min(1).max(2_147_483_647).default(DEFAULT_BODY_READ_TIMEOUT_MS),
+  turnTimeoutMs: z.natural().min(1).max(2_147_483_647).default(120_000),
+  heartbeatIntervalMs: z.natural().max(2_147_483_647).default(15_000),
+  shutdownTimeoutMs: z.natural().min(1).max(2_147_483_647).default(30_000),
+  maxCachedSessions: z.natural().min(1).default(100),
+  idleTimeoutMs: z.natural().min(1).max(2_147_483_647).default(900_000),
 })
 
 /** Stable JSON error response body. */
@@ -141,6 +163,9 @@ export interface TurnHandlerDependencies {
   readonly pool: Pick<SessionPool, 'acquire'>
   readonly coordinator: Pick<TurnCoordinator, 'run'>
   readonly maxBodyBytes: number
+  readonly bodyReadTimeoutMs?: number
+  /** Stops admitted HTTP requests when their ingress is shutting down. */
+  readonly shutdownSignal?: AbortSignal
   readonly resolveToken: () => Promise<string | undefined>
   readonly requiresBackendAccess: () => boolean
   readonly reportUnexpected: (requestId: string | undefined, error: unknown) => void
@@ -152,6 +177,14 @@ export class DelegatedAuthorizationError extends Error {
   public constructor() {
     super('valid delegated ACX authorization is required')
     this.name = 'DelegatedAuthorizationError'
+  }
+}
+
+/** Ingress cleanup is still pending; this does not certify persistence. */
+export class IngressShutdownTimeoutError extends Error {
+  public constructor() {
+    super('ACX ingress shutdown timed out; cleanup is incomplete')
+    this.name = 'IngressShutdownTimeoutError'
   }
 }
 
@@ -223,8 +256,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     agents: ctx.agents,
     agentDefaultModel: ctx.agentDefaultModel,
     sessionPersistence: ctx.sessionPersistence,
+    sessions: ctx.sessions,
   }, resolved.cwd, {
     bindingStore,
+    maxCachedSessions: resolved.maxCachedSessions,
+    idleTimeoutMs: resolved.idleTimeoutMs,
     setup: ({ sessionId, binding, signal }) => ctx.acxAgentRuntime.createSetup({
       binding,
       sessionId,
@@ -232,11 +268,18 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       surface: 'http',
     }),
   })
-  const coordinator = new TurnCoordinator(ctx)
+  const coordinator = new TurnCoordinator(ctx, {
+    turnTimeoutMs: resolved.turnTimeoutMs,
+    heartbeatIntervalMs: resolved.heartbeatIntervalMs,
+  })
+  const shutdown = new AbortController()
+  const requests = new Set<Promise<void>>()
   const turnHandler = createTurnHandler({
     pool,
     coordinator,
     maxBodyBytes: resolved.maxBodyBytes,
+    bodyReadTimeoutMs: resolved.bodyReadTimeoutMs,
+    shutdownSignal: shutdown.signal,
     resolveToken: async () => (await ctx.credentials.resolve(tokenRef))?.value,
     requiresBackendAccess: () => ctx.acxAgentRuntime.hasBackend,
     reportUnexpected: (requestId, error) => {
@@ -282,7 +325,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             })
             return
           }
-          return turnHandler(request, response)
+          const handling = turnHandler(request, response)
+          requests.add(handling)
+          void handling.then(
+            () => { requests.delete(handling) },
+            () => { requests.delete(handling) },
+          )
+          return handling
         },
       })
     } catch (error: unknown) {
@@ -290,12 +339,29 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       throw error
     }
 
-    return async () => {
+    let closing: Promise<void> | undefined
+    return () => {
+      if (closing !== undefined) return closing
       accepting = false
       unregisterTurns?.()
       unregisterHealth()
-      await coordinator.dispose()
-      await pool.dispose()
+      pool.stopAccepting()
+      // Establish Agent idle/flush barriers before HTTP cancellation can start
+      // a detached close. Never detach a handle ahead of those barriers.
+      const turnCleanup = coordinator.dispose()
+      shutdown.abort(new Error('HTTP ingress is shutting down'))
+      const cleanup = Promise.all([
+        turnCleanup.then(() => pool.dispose()),
+        ...requests,
+      ]).then(() => {})
+      closing = waitForIngressShutdown(cleanup, resolved.shutdownTimeoutMs)
+        .catch((error: unknown) => {
+          ctx.logger.warn(error instanceof IngressShutdownTimeoutError
+            ? 'acx-agent-http-ingress: shutdown timed out; cleanup is incomplete'
+            : 'acx-agent-http-ingress: shutdown failed; cleanup is incomplete')
+          throw error
+        })
+      return closing
     }
   }, 'acx-agent-http-ingress: HTTP routes')
 }
@@ -311,11 +377,47 @@ function resolveConfig(config: Config): Required<Config> {
   if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes <= 0) {
     throw new TypeError('acx-agent-http-ingress: maxBodyBytes must be a positive safe integer')
   }
+  const bodyReadTimeoutMs = config.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS
+  const turnTimeoutMs = config.turnTimeoutMs ?? 120_000
+  const heartbeatIntervalMs = config.heartbeatIntervalMs ?? 15_000
+  const shutdownTimeoutMs = config.shutdownTimeoutMs ?? 30_000
+  const idleTimeoutMs = config.idleTimeoutMs ?? 900_000
+  const maxCachedSessions = config.maxCachedSessions ?? 100
+  for (const [field, value] of Object.entries({ bodyReadTimeoutMs, turnTimeoutMs, shutdownTimeoutMs, idleTimeoutMs, maxCachedSessions })) {
+    if (!Number.isSafeInteger(value) || value < 1 || value > 2_147_483_647) {
+      throw new TypeError(`acx-agent-http-ingress: ${field} must be a positive timer-safe integer`)
+    }
+  }
+  if (!Number.isSafeInteger(heartbeatIntervalMs) || heartbeatIntervalMs < 0 || heartbeatIntervalMs > 2_147_483_647) {
+    throw new TypeError('acx-agent-http-ingress: heartbeatIntervalMs must be zero or a positive timer-safe integer')
+  }
   return {
+    bodyReadTimeoutMs,
+    turnTimeoutMs,
+    heartbeatIntervalMs,
+    shutdownTimeoutMs,
+    idleTimeoutMs,
+    maxCachedSessions,
     bindingDirectory: config.bindingDirectory,
     credentialRef: config.credentialRef ?? DEFAULT_CREDENTIAL_REF,
     cwd: config.cwd,
     maxBodyBytes,
+  }
+}
+
+async function waitForIngressShutdown(cleanup: Promise<void>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    // Racing only bounds this caller's wait. The original cleanup keeps its
+    // ownership and rejection observer until the actual barriers settle.
+    await Promise.race([
+      cleanup,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new IngressShutdownTimeoutError()), timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 
@@ -342,15 +444,22 @@ export function createTurnHandler(dependencies: TurnHandlerDependencies) {
     const onResponseClose = () => {
       if (!response.writableEnded) abortConnection()
     }
+    const onShutdown = () => {
+      abortConnection()
+      if (!response.destroyed) response.destroy()
+    }
     request.once('aborted', abortConnection)
     response.once('close', onResponseClose)
+    dependencies.shutdownSignal?.addEventListener('abort', onShutdown, { once: true })
     if (request.aborted || response.destroyed) abortConnection()
+    if (dependencies.shutdownSignal?.aborted) onShutdown()
 
     try {
       await handleTurnRequest(dependencies, request, response, abort)
     } finally {
       request.off('aborted', abortConnection)
       response.off('close', onResponseClose)
+      dependencies.shutdownSignal?.removeEventListener('abort', onShutdown)
     }
   }
 }
@@ -400,12 +509,23 @@ async function handleTurnRequest(
 
     let parsed: TurnRequest
     try {
-      const body = await readJsonRequestBody(request, { maxBytes: dependencies.maxBodyBytes })
+      const body = await readJsonRequestBody({
+        headers: request.headers,
+        // Preserve the response socket until a body error has been written.
+        [Symbol.asyncIterator]: () => request.iterator({ destroyOnReturn: false }),
+      }, {
+        maxBytes: dependencies.maxBodyBytes,
+        timeoutMs: dependencies.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS,
+        signal: abort.signal,
+      })
       parsed = parseTurnRequest(body)
     } catch (error: unknown) {
       if (abort.signal.aborted || response.destroyed) return
       if (error instanceof JsonBodyError) {
-        writeHttpError(response, error.status, publicBodyError(error))
+        // An incomplete body cannot be reused as the next keep-alive request.
+        // Node closes the connection after flushing the error response.
+        response.shouldKeepAlive = false
+        writeHttpError(response, error.status, publicBodyError(error), { connection: 'close' })
         return
       }
       if (error instanceof ProtocolValidationError) {
@@ -417,10 +537,11 @@ async function handleTurnRequest(
       }
       dependencies.reportUnexpected(undefined, error)
       if (!response.destroyed && !response.headersSent) {
+        response.shouldKeepAlive = false
         writeHttpError(response, 500, {
           code: 'INTERNAL_ERROR',
           message: 'request body could not be read',
-        })
+        }, { connection: 'close' })
       }
       return
     }
@@ -617,6 +738,13 @@ function coordinatorWriter(response: ServerResponse): CoordinatorResponseWriter 
     drain(): Promise<void> {
       return tail
     },
+    heartbeat(): Promise<void> {
+      if (ended || terminalQueued) return Promise.resolve()
+      tail = tail.then(async () => {
+        if (!ended && !terminalQueued) await sse.heartbeat()
+      })
+      return tail
+    },
     abort(): void {
       ended = true
       if (!response.destroyed) response.destroy()
@@ -644,6 +772,9 @@ function acceptsEventStream(value: string | undefined): boolean {
 }
 
 function publicBodyError(error: JsonBodyError): HttpErrorBody {
+  if (error.status === 408) {
+    return { code: 'REQUEST_TIMEOUT', message: 'request body read deadline exceeded' }
+  }
   if (error.status === 413) {
     return { code: 'PAYLOAD_TOO_LARGE', message: 'request body is too large' }
   }

@@ -95,7 +95,265 @@ function turnRequest(origin: string, init: RequestInit = {}): Promise<Response> 
   })
 }
 
+function stalledBodyConnection() {
+  const iterator = {
+    next: vi.fn(() => new Promise<IteratorResult<Uint8Array>>(() => {})),
+    return: vi.fn(async () => ({ done: true, value: undefined })),
+  }
+  const request = Object.assign(new EventEmitter(), {
+    aborted: false,
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${TOKEN}`,
+      accept: 'text/event-stream',
+      'content-type': 'application/json',
+    },
+    iterator: vi.fn(() => iterator),
+    destroy: vi.fn(),
+  })
+  const response = Object.assign(new EventEmitter(), {
+    destroyed: false,
+    writableEnded: false,
+    headersSent: false,
+    shouldKeepAlive: true,
+    writeHead: vi.fn((_status: number, _headers: Record<string, string>) => {}),
+    end: vi.fn((_chunk?: Uint8Array) => {}),
+    destroy: vi.fn<() => void>(),
+  })
+  response.destroy.mockImplementation(() => {
+    response.destroyed = true
+    response.emit('close')
+  })
+  return { request, response, iterator }
+}
+
 describe('agent HTTP turn handler', () => {
+  it('does no authentication or session work when shutdown has already begun', async () => {
+    const shutdown = new AbortController()
+    shutdown.abort()
+    const deps = dependencies({ shutdownSignal: shutdown.signal })
+    const { request, response } = stalledBodyConnection()
+
+    await createTurnHandler(deps)(request as unknown as IncomingMessage, response as unknown as ServerResponse)
+
+    expect(response.destroy).toHaveBeenCalledOnce()
+    expect(deps.resolveToken).not.toHaveBeenCalled()
+    expect(request.iterator).not.toHaveBeenCalled()
+    expect(deps.pool.acquire).not.toHaveBeenCalled()
+  })
+
+  it('closes pending authentication on shutdown and ignores a late credential result', async () => {
+    const credential = Promise.withResolvers<string>()
+    const shutdown = new AbortController()
+    const removeListener = vi.spyOn(shutdown.signal, 'removeEventListener')
+    const deps = dependencies({ shutdownSignal: shutdown.signal, resolveToken: () => credential.promise })
+    const { request, response } = stalledBodyConnection()
+    const handled = createTurnHandler(deps)(request as unknown as IncomingMessage, response as unknown as ServerResponse)
+
+    shutdown.abort()
+    expect(response.destroy).toHaveBeenCalledOnce()
+    credential.resolve(TOKEN)
+    await handled
+
+    expect(request.iterator).not.toHaveBeenCalled()
+    expect(deps.pool.acquire).not.toHaveBeenCalled()
+    expect(response.writeHead).not.toHaveBeenCalled()
+    expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function))
+  })
+
+  it('interrupts a stalled body during shutdown and clears its read timer', async () => {
+    vi.useFakeTimers()
+    try {
+      const shutdown = new AbortController()
+      const deps = dependencies({ shutdownSignal: shutdown.signal })
+      const { request, response, iterator } = stalledBodyConnection()
+      const handled = createTurnHandler(deps)(request as unknown as IncomingMessage, response as unknown as ServerResponse)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(iterator.next).toHaveBeenCalledOnce()
+
+      shutdown.abort()
+      await handled
+
+      expect(iterator.return).toHaveBeenCalledOnce()
+      expect(response.destroy).toHaveBeenCalledOnce()
+      expect(response.writeHead).not.toHaveBeenCalled()
+      expect(deps.pool.acquire).not.toHaveBeenCalled()
+      expect(request.listenerCount('aborted')).toBe(0)
+      expect(response.listenerCount('close')).toBe(0)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels pending Agent acquisition without starting a turn when the handle arrives late', async () => {
+    vi.useFakeTimers()
+    try {
+      const shutdown = new AbortController()
+      const created = Promise.withResolvers<AgentHandle>()
+      let acquiredSignal: AbortSignal | undefined
+      const lease = {
+        agent: vi.fn((signal: AbortSignal) => { acquiredSignal = signal; return created.promise }),
+        release: vi.fn(),
+      }
+      const deps = dependencies({ shutdownSignal: shutdown.signal, pool: { acquire: vi.fn(() => lease) } })
+      const { request, response, iterator } = stalledBodyConnection()
+      iterator.next.mockResolvedValueOnce({ done: false, value: Buffer.from(JSON.stringify(VALID_REQUEST)) })
+        .mockResolvedValueOnce({ done: true, value: undefined })
+      const handled = createTurnHandler(deps)(request as unknown as IncomingMessage, response as unknown as ServerResponse)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(lease.agent).toHaveBeenCalledOnce()
+
+      shutdown.abort()
+      expect(acquiredSignal?.aborted).toBe(true)
+      created.resolve({ agent: {} } as AgentHandle)
+      await handled
+
+      expect(response.destroy).toHaveBeenCalledOnce()
+      expect(deps.coordinator.run).not.toHaveBeenCalled()
+      expect(response.writeHead).not.toHaveBeenCalled()
+      expect(lease.release).toHaveBeenCalledOnce()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('serializes tool progress and heartbeats before the terminal event', async () => {
+    const { request, response, iterator } = stalledBodyConnection()
+    iterator.next.mockResolvedValueOnce({ done: false, value: Buffer.from(JSON.stringify(VALID_REQUEST)) })
+      .mockResolvedValueOnce({ done: true, value: undefined })
+    const frames: string[] = []
+    Object.assign(response, {
+      flushHeaders: vi.fn(),
+      write: vi.fn((frame: string) => { frames.push(frame); return true }),
+    })
+    const accepted = {
+      requestId: VALID_REQUEST.requestId, sessionId: VALID_REQUEST.sessionId, turnId: 1,
+    }
+    const called = {
+      ...accepted, step: 1, toolCallId: 'T1', toolName: 'knowledge_search', status: 'called',
+    } as const
+    const completed = { ...called, status: 'completed' } as const
+    const deps = dependencies({
+      coordinator: {
+        run: vi.fn(async (_handle, _request, writer) => {
+          expect(writer.heartbeat).toEqual(expect.any(Function))
+          await writer.send({ event: 'turn.accepted', data: accepted })
+          await writer.send({ event: 'tool.progress', data: called })
+          await writer.heartbeat?.()
+          await writer.send({ event: 'tool.progress', data: completed })
+          await writer.send({ event: 'turn.completed', data: { reason: 'completed' } })
+          await expect(writer.send({ event: 'tool.progress', data: completed }))
+            .rejects.toThrow('SSE terminal event has already been queued')
+          await writer.heartbeat?.()
+          await writer.end()
+        }),
+      },
+    })
+
+    await createTurnHandler(deps)(request as unknown as IncomingMessage, response as unknown as ServerResponse)
+
+    expect(frames).toEqual([
+      `event: turn.accepted\ndata: ${JSON.stringify(accepted)}\n\n`,
+      `event: tool.progress\ndata: ${JSON.stringify(called)}\n\n`,
+      ': heartbeat\n\n',
+      `event: tool.progress\ndata: ${JSON.stringify(completed)}\n\n`,
+      'event: turn.completed\ndata: {"reason":"completed"}\n\n',
+    ])
+    expect(response.end).toHaveBeenCalledOnce()
+  })
+
+  it('returns a bounded 408 and closes keep-alive without acquiring a session', async () => {
+    vi.useFakeTimers()
+    try {
+      const deps = dependencies({ bodyReadTimeoutMs: 25 })
+      const { request, response, iterator } = stalledBodyConnection()
+      const handled = createTurnHandler(deps)(
+        request as unknown as IncomingMessage,
+        response as unknown as ServerResponse,
+      )
+
+      await vi.advanceTimersByTimeAsync(25)
+      await handled
+
+      expect(response.writeHead).toHaveBeenCalledWith(408, expect.objectContaining({ connection: 'close' }))
+      expect(JSON.parse(Buffer.from(response.end.mock.calls[0]?.[0] ?? []).toString('utf8'))).toEqual({
+        code: 'REQUEST_TIMEOUT', message: 'request body read deadline exceeded',
+      })
+      expect(response.shouldKeepAlive).toBe(false)
+      expect(request.iterator).toHaveBeenCalledWith({ destroyOnReturn: false })
+      expect(request.destroy).not.toHaveBeenCalled()
+      expect(iterator.return).toHaveBeenCalledOnce()
+      expect(deps.pool.acquire).not.toHaveBeenCalled()
+      expect(deps.coordinator.run).not.toHaveBeenCalled()
+      expect(deps.reportUnexpected).not.toHaveBeenCalled()
+      expect(request.listenerCount('aborted')).toBe(0)
+      expect(response.listenerCount('close')).toBe(0)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['request', 'response'] as const)('stops a stalled body when the %s disconnects without replying', async (closed) => {
+    vi.useFakeTimers()
+    try {
+      const deps = dependencies({ bodyReadTimeoutMs: 25 })
+      const { request, response, iterator } = stalledBodyConnection()
+      const handled = createTurnHandler(deps)(
+        request as unknown as IncomingMessage,
+        response as unknown as ServerResponse,
+      )
+      await vi.advanceTimersByTimeAsync(0)
+      expect(iterator.next).toHaveBeenCalledOnce()
+
+      if (closed === 'request') {
+        request.aborted = true
+        request.emit('aborted')
+      } else {
+        response.destroyed = true
+        response.emit('close')
+      }
+      await handled
+
+      expect(response.writeHead).not.toHaveBeenCalled()
+      expect(response.end).not.toHaveBeenCalled()
+      expect(iterator.return).toHaveBeenCalledOnce()
+      expect(deps.pool.acquire).not.toHaveBeenCalled()
+      expect(deps.coordinator.run).not.toHaveBeenCalled()
+      expect(deps.reportUnexpected).not.toHaveBeenCalled()
+      expect(request.listenerCount('aborted')).toBe(0)
+      expect(response.listenerCount('close')).toBe(0)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('closes unread input after an unexpected read failure without exposing its cause', async () => {
+    const deps = dependencies()
+    const { request, response, iterator } = stalledBodyConnection()
+    const failure = new Error('private transport details')
+    iterator.next.mockRejectedValueOnce(failure)
+
+    await createTurnHandler(deps)(
+      request as unknown as IncomingMessage,
+      response as unknown as ServerResponse,
+    )
+
+    expect(response.writeHead).toHaveBeenCalledWith(500, expect.objectContaining({ connection: 'close' }))
+    expect(JSON.parse(Buffer.from(response.end.mock.calls[0]?.[0] ?? []).toString('utf8'))).toEqual({
+      code: 'INTERNAL_ERROR', message: 'request body could not be read',
+    })
+    expect(response.shouldKeepAlive).toBe(false)
+    expect(request.destroy).not.toHaveBeenCalled()
+    expect(iterator.return).toHaveBeenCalledOnce()
+    expect(deps.pool.acquire).not.toHaveBeenCalled()
+    expect(deps.coordinator.run).not.toHaveBeenCalled()
+    expect(deps.reportUnexpected).toHaveBeenCalledWith(undefined, failure)
+  })
+
   it('does no authentication or session work for an already closed connection', async () => {
     const deps = dependencies()
     const request = Object.assign(new EventEmitter(), {

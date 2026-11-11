@@ -3,6 +3,9 @@ import { TextDecoder } from 'node:util'
 
 import type { HeaderBag } from './auth.js'
 
+/** Default absolute deadline for receiving one JSON request body. */
+export const DEFAULT_BODY_READ_TIMEOUT_MS = 10_000
+
 /**
  * Request shape required for body parsing.
  */
@@ -15,6 +18,10 @@ export interface JsonBodyRequest extends AsyncIterable<Uint8Array | ArrayBuffer 
  */
 export interface ReadJsonBodyOptions {
   readonly maxBytes: number
+  /** Total read time, not a per-chunk idle timeout. */
+  readonly timeoutMs?: number
+  /** Connection cancellation; timeout remains a distinct HTTP error. */
+  readonly signal?: AbortSignal
 }
 
 /**
@@ -57,6 +64,12 @@ export async function readJsonRequestBody(
   options: ReadJsonBodyOptions,
 ): Promise<unknown> {
   const maxBytes = requirePositiveSafeInteger(options.maxBytes, 'maxBytes')
+  const timeoutMs = requirePositiveSafeInteger(
+    options.timeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS,
+    'timeoutMs',
+  )
+  if (timeoutMs > 2_147_483_647) throw new RangeError('timeoutMs must be a timer-safe integer')
+  options.signal?.throwIfAborted()
   assertJsonContentType(request.headers)
 
   const announcedLength = parseContentLengthHeader(request.headers)
@@ -70,20 +83,55 @@ export async function readJsonRequestBody(
 
   const chunks: Buffer[] = []
   let totalBytes = 0
+  let iterator: AsyncIterator<Uint8Array | ArrayBuffer | string> | undefined
+  let finished = false
+  const deadline = performance.now() + timeoutMs
+  const timeoutError = new JsonBodyError(408, 'body_timeout', 'request body read deadline exceeded')
+  const interrupted = Promise.withResolvers<never>()
+  // Cleanup must also be safe if cancellation happens while creating the iterator.
+  void interrupted.promise.catch(() => {})
+  const onAbort = () => interrupted.reject(options.signal?.reason)
+  const timer = setTimeout(() => interrupted.reject(timeoutError), timeoutMs)
+  options.signal?.addEventListener('abort', onAbort, { once: true })
 
-  for await (const chunk of request) {
-    const bufferChunk = normalizeChunk(chunk)
-    totalBytes += bufferChunk.byteLength
+  try {
+    options.signal?.throwIfAborted()
+    iterator = request[Symbol.asyncIterator]()
+    while (true) {
+      options.signal?.throwIfAborted()
+      if (performance.now() >= deadline) throw timeoutError
+      const next = await Promise.race([iterator.next(), interrupted.promise])
+      options.signal?.throwIfAborted()
+      if (performance.now() >= deadline) throw timeoutError
+      if (next.done) {
+        finished = true
+        break
+      }
+      const bufferChunk = normalizeChunk(next.value)
+      totalBytes += bufferChunk.byteLength
 
-    if (totalBytes > maxBytes) {
-      throw new JsonBodyError(
-        413,
-        'body_too_large',
-        `request body exceeds ${maxBytes} bytes`,
-      )
+      if (totalBytes > maxBytes) {
+        throw new JsonBodyError(
+          413,
+          'body_too_large',
+          `request body exceeds ${maxBytes} bytes`,
+        )
+      }
+
+      chunks.push(bufferChunk)
     }
-
-    chunks.push(bufferChunk)
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onAbort)
+    if (!finished && iterator?.return !== undefined) {
+      // A pending next()/return() may never settle. Stop requesting chunks now;
+      // the HTTP owner closes incomplete requests after writing its error.
+      try {
+        void Promise.resolve(iterator.return()).catch(() => {})
+      } catch {
+        // Preserve the original read failure if iterator cleanup throws.
+      }
+    }
   }
 
   const bodyBuffer = Buffer.concat(chunks)

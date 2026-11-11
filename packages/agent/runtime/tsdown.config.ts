@@ -4,7 +4,7 @@ export default defineConfig({
   entry: [
     'src/index.ts',
     'src/agent.ts',
-    'src/backend-http.ts',
+    'src/backend-grpc.ts',
     'src/preset-root.ts',
     'src/invariant.ts',
   ],
@@ -16,6 +16,8 @@ export default defineConfig({
   target: 'es2024',
   fixedExtension: false,
   deps: {
-    neverBundle: specifier => specifier.startsWith('@deepseek-ai/'),
+    neverBundle: specifier => specifier.startsWith('@deepseek-ai/')
+      || specifier.startsWith('@bufbuild/')
+      || specifier.startsWith('@grpc/'),
   },
 })

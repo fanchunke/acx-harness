@@ -263,7 +263,7 @@ function startDsh(home: string, database: string, port: number, cwd: string): Ru
     cwd,
     env: runtimeEnvironment({
       DSH_HOME: home,
-      ACX_BACKEND_BASE_URL: 'http://127.0.0.1:9',
+      ACX_STUDIO_GRPC_TARGET: '127.0.0.1:9',
     }),
     stdio: ['ignore', 'pipe', 'pipe'],
   })

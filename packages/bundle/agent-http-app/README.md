@@ -4,14 +4,16 @@
 
 安装该包会挂载：
 
-- `@acx/dsh-agent-runtime`，统一提供 Persona、`knowledge_search`，并承载后续 Task SOP Agent 行为；
-- 设置 `ACX_BACKEND_BASE_URL` 时启用的 `@acx/dsh-agent-runtime/backend-http`；
+- `@acx/dsh-agent-runtime`，统一提供 Persona、`knowledge_search` 和只读 Task SOP Agent 行为；
+- 设置 `ACX_STUDIO_GRPC_TARGET` 时启用的 `@acx/dsh-agent-runtime/backend-grpc`；
 - `@acx/dsh-agent-http-ingress`，提供 Bearer 鉴权的 `/v1/agent/turns` 与 SSE；
 - DSH WebServer 和 SQLite session persistence；
 - 必填的数据库路径，以及从该路径派生的 session identity sidecar；
 - 默认 `deepseek-official/deepseek-v4-flash` 模型。
 
 该 bundle 会禁用 shell、filesystem、workflow、web 和 subagent 等客服 Agent 默认不需要的工具栈。模型循环继续由官方 DSH AgentLoop 提供。
+
+本 TS profile 固定使用 `deepseek-official/deepseek-v4-flash`。按 App 选择模型与 Go 调用适配留到后续评估；当前不修改原始 Go 项目，也不把固定 profile 当作已经完成产品模型适配。
 
 ## 安装和启动
 
@@ -32,23 +34,24 @@ dsh --profile acx-agent-http \
 
 ## 后端与凭证
 
-`ACX_AGENT_HTTP_TOKEN` 保护 Go 到 TS 的 HTTP ingress，不提供 token CLI 参数。可以由容器入口通过 `ACX_AGENT_HTTP_TOKEN_FILE` 注入。
+`ACX_AGENT_HTTP_TOKEN` 保护 TS HTTP ingress，不提供 token CLI 参数。可以由容器入口通过 `ACX_AGENT_HTTP_TOKEN_FILE` 注入。
 
-设置下面的环境变量后，runtime 会在每个用户 turn 的第一个 `agent/pre-step` 读取当前 App、Persona 和知识范围；一个 turn 内固定同一份结果，下一个 turn 重新读取，因此已接入的后台修改不需要发布配置版本。Task SOP catalog 尚未接入：
+设置下面的环境变量后，runtime 会在每个用户 turn 首次 `system-prompt/assemble` 时读取当前 App、Persona 和知识范围，并在首个模型请求前注入动态 Persona；一个 turn 内固定同一份结果，下一个 turn 重新读取，因此已接入的后台修改不需要发布配置版本。Task SOP catalog 尚未接入：
 
 ```sh
-export ACX_BACKEND_BASE_URL=http://go-control-plane:8080
+export ACX_STUDIO_GRPC_TARGET=go-control-plane:9800
+export ACX_STUDIO_GRPC_TRANSPORT_SECURITY=plaintext
 ```
 
-Go facade 还必须通过 `X-ACX-Delegated-Authorization` 传递当前请求的短期 ACX JWT：
+调用 TS ingress 的可信客户端还必须通过 `X-ACX-Delegated-Authorization` 传递当前请求的短期 ACX JWT；Go 消费端尚未接入：
 
 ```text
 X-ACX-Delegated-Authorization: Bearer <current ACX JWT>
 ```
 
-服务级 token 和 delegated JWT 用途不同，不能复用。没有设置 `ACX_BACKEND_BASE_URL` 时 bundle 仍可单独运行，用于验证静态 Persona 和基础 Agent 生命周期。
+当前协议将服务级 token 和 delegated JWT 分开：前者授权可信客户端调用 TS ingress，后者作为每 turn 身份通过 gRPC metadata 传给 ACX Studio。没有设置 `ACX_STUDIO_GRPC_TARGET` 时 bundle 仍可单独运行，用于验证静态 Persona 和基础 Agent 生命周期。
 
-当前可用的动态 Agent capability 是 Knowledge Search。Backend Persona 已进入 turn context，但模型仍使用静态 fallback Persona；动态 Persona 注入需要先具备可持久重建的模型输入机制。Task SOP 只完成领域类型，backend 暂时返回空 catalog；激活、prompt/tool 门控与 action executor 后续实现。
+当前已实现动态 Persona、Knowledge Search、最终回答和只读 SOP 工具；实际模型输入沿用 DSH 的 `request/header` 记录。设置 backend 时 bundle 同时开启 `knowledgeSearchEnabled` 与 `taskSopEnabled`，未设置时两者关闭。gRPC adapter 仍返回空任务目录，工具接入不表示已有真实业务任务可选。SOP 指令、知识范围和工具门控已编写，条件与 action executor 后续实现，详见 [Task SOP](../../../docs/task-sop.md)。新增行为尚未运行测试或真实联调。
 
 当前示例假定 Go 与 TS 位于同一个 private container network。跨主机或跨不可信网络部署时，必须由基础设施增加 HTTPS 或 mTLS。
 

@@ -15,3 +15,5 @@ secrets/
 *.sqlite3-*
 *.log
 .DS_Store
+.omx/
+.grpc-generation-*/

@@ -104,7 +104,7 @@ describe('ACX agent HTTP app bundle patch', () => {
   it('mounts the shared runtime, optional backend adapter, and HTTP ingress once', () => {
     const inserted = readBundleRows().flatMap(row => row.insert ?? [])
     expect(inserted.filter(row => row.id === 'acx-agent-runtime')).toHaveLength(1)
-    expect(inserted.filter(row => row.id === 'acx-agent-runtime-backend-http')).toHaveLength(1)
+    expect(inserted.filter(row => row.id === 'acx-agent-runtime-backend-grpc')).toHaveLength(1)
     expect(inserted.filter(row => row.id === 'acx-agent')).toHaveLength(1)
     expect(inserted.filter(row => row.id === 'acx-agent-http-app-startup')).toHaveLength(1)
     expect(inserted.filter(row => row.id === 'acx-session-persistence-sqlite')).toHaveLength(1)
@@ -113,23 +113,27 @@ describe('ACX agent HTTP app bundle patch', () => {
 
     expect(inserted.find(row => row.id === 'acx-agent-runtime')?.name)
       .toBe('@acx/dsh-agent-runtime')
-    expect(inserted.find(row => row.id === 'acx-agent-runtime-backend-http'))
+    expect(inserted.find(row => row.id === 'acx-agent-runtime-backend-grpc'))
       .toMatchObject({
-        name: '@acx/dsh-agent-runtime/backend-http',
-        disabled: { __jsExpr: '!process.env.ACX_BACKEND_BASE_URL' },
+        name: '@acx/dsh-agent-runtime/backend-grpc',
+        disabled: { __jsExpr: '!process.env.ACX_STUDIO_GRPC_TARGET' },
         config: {
-          backendBaseUrl: { __jsExpr: 'process.env.ACX_BACKEND_BASE_URL' },
+          grpcTarget: { __jsExpr: 'process.env.ACX_STUDIO_GRPC_TARGET' },
+          transportSecurity: {
+            __jsExpr: "process.env.ACX_STUDIO_GRPC_TRANSPORT_SECURITY || 'plaintext'",
+          },
         },
       })
     expect(inserted.find(row => row.id === 'acx-agent')).toMatchObject({
       name: '@acx/dsh-agent-runtime/agent',
       config: {
-        knowledgeSearchEnabled: { __jsExpr: 'Boolean(process.env.ACX_BACKEND_BASE_URL)' },
+        knowledgeSearchEnabled: { __jsExpr: 'Boolean(process.env.ACX_STUDIO_GRPC_TARGET)' },
+        taskSopEnabled: { __jsExpr: 'Boolean(process.env.ACX_STUDIO_GRPC_TARGET)' },
       },
     })
     expect(inserted.findIndex(row => row.id === 'acx-agent-runtime'))
-      .toBeLessThan(inserted.findIndex(row => row.id === 'acx-agent-runtime-backend-http'))
-    expect(inserted.findIndex(row => row.id === 'acx-agent-runtime-backend-http'))
+      .toBeLessThan(inserted.findIndex(row => row.id === 'acx-agent-runtime-backend-grpc'))
+    expect(inserted.findIndex(row => row.id === 'acx-agent-runtime-backend-grpc'))
       .toBeLessThan(inserted.findIndex(row => row.id === 'acx-agent'))
     expect(inserted.find(row => row.id === 'acx-agent-http-app-startup')?.name)
       .toBe('@acx/dsh-agent-http-app')

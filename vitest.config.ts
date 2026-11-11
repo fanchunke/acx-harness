@@ -8,8 +8,8 @@ export default defineConfig({
         './packages/agent/runtime/src/agent.ts',
         import.meta.url,
       )),
-      '@acx/dsh-agent-runtime/backend-http': fileURLToPath(new URL(
-        './packages/agent/runtime/src/backend-http.ts',
+      '@acx/dsh-agent-runtime/backend-grpc': fileURLToPath(new URL(
+        './packages/agent/runtime/src/backend-grpc.ts',
         import.meta.url,
       )),
       '@acx/dsh-agent-runtime/invariant': fileURLToPath(new URL(

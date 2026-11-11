@@ -1,5 +1,5 @@
 import type { Agent, AgentHandle, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
-import { SessionId, type SessionId as SessionIdValue } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session, type SessionId as SessionIdValue } from '@deepseek-ai/dsh-session'
 import {
   SessionPersistenceNotFoundError,
   type SessionPersistence,
@@ -31,6 +31,10 @@ export interface SessionPoolContext {
     currentSelection(): AgentOptions
   }
   readonly sessionPersistence: Pick<SessionPersistence, 'inspect'>
+  readonly sessions: {
+    /** Persist all accepted session events before dropping an idle Agent. */
+    flush(session: Session): Promise<boolean>
+  }
 }
 
 export interface SessionLease {
@@ -109,7 +113,19 @@ export interface SessionPoolOptions {
   readonly bindingStore: SessionBindingStore
   /** Shared runtime setup factory; omitted only by transport-level unit tests. */
   readonly setup?: SessionSetupFactory
+  /** Cache target; active Agents may temporarily exceed it until their leases end. */
+  readonly maxCachedSessions?: number
+  /** How long an unleased, idle Agent can remain cached. */
+  readonly idleTimeoutMs?: number
+  /** Interval between idle-cache maintenance passes. */
+  readonly sweepIntervalMs?: number
 }
+
+export const DEFAULT_MAX_CACHED_SESSIONS = 100
+export const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 15 * 60_000
+export const DEFAULT_SESSION_SWEEP_INTERVAL_MS = 60_000
+
+const MAX_TIMER_MS = 2_147_483_647
 
 interface OwnedLease extends SessionLease {
   readonly abort: AbortController
@@ -126,26 +142,54 @@ export class SessionPool {
   private readonly handles = new Map<string, AgentHandle>()
   private readonly creations = new Map<string, Promise<AgentHandle>>()
   private readonly bindings = new Map<string, AcxTurnBinding>()
+  /** Insertion order tracks least recently released idle sessions. */
+  private readonly idleSince = new Map<string, number>()
+  private readonly evictions = new Map<string, Promise<void>>()
+  private readonly disposals = new WeakMap<AgentHandle, Promise<void>>()
+  private readonly maxCachedSessions: number
+  private readonly idleTimeoutMs: number
+  private readonly sweepTimer: ReturnType<typeof setInterval>
+  private accepting = true
   private closed = false
+  private disposal: Promise<void> | undefined
 
   constructor(
     private readonly ctx: SessionPoolContext,
     private readonly cwd: string,
     private readonly options: SessionPoolOptions,
-  ) {}
+  ) {
+    this.maxCachedSessions = positiveInteger(
+      options.maxCachedSessions ?? DEFAULT_MAX_CACHED_SESSIONS,
+      'maxCachedSessions',
+    )
+    this.idleTimeoutMs = positiveInteger(
+      options.idleTimeoutMs ?? DEFAULT_SESSION_IDLE_TIMEOUT_MS,
+      'idleTimeoutMs',
+    )
+    const sweepIntervalMs = positiveInteger(
+      options.sweepIntervalMs ?? DEFAULT_SESSION_SWEEP_INTERVAL_MS,
+      'sweepIntervalMs',
+      MAX_TIMER_MS,
+    )
+    this.sweepTimer = setInterval(() => {
+      void this.trimCache()
+    }, sweepIntervalMs)
+    this.sweepTimer.unref()
+  }
 
   acquire(
     sessionId: string,
     binding: AcxTurnBinding,
   ): SessionLease | undefined {
-    if (this.closed) return undefined
+    if (!this.accepting) return undefined
     this.clearStaleSession(sessionId)
 
     const existingBinding = this.bindings.get(sessionId)
     if (existingBinding !== undefined && !bindingsEqual(existingBinding, binding)) {
       throw new SessionBindingMismatchError(sessionId)
     }
-    if (this.activeLeases.has(sessionId)) return undefined
+    // A lease cannot race the flush/dispose boundary of the previous cached Agent.
+    if (this.activeLeases.has(sessionId) || this.evictions.has(sessionId)) return undefined
 
     const ownedBinding = existingBinding ?? freezeBinding(binding)
     this.bindings.set(sessionId, ownedBinding)
@@ -163,36 +207,67 @@ export class SessionPool {
       },
     }
     this.activeLeases.set(sessionId, lease)
+    this.idleSince.delete(sessionId)
     return lease
   }
 
-  async dispose(): Promise<void> {
-    if (this.closed) return
-    this.closed = true
+  /** Stop admissions and maintenance without releasing existing session ownership. */
+  stopAccepting(): void {
+    this.accepting = false
+    clearInterval(this.sweepTimer)
+  }
 
+  dispose(): Promise<void> {
+    if (this.disposal !== undefined) return this.disposal
+    this.stopAccepting()
+    this.closed = true
+    // Publish the shared barrier before cancellation callbacks can re-enter disposal.
+    this.disposal = Promise.resolve().then(() => this.disposeOwned())
+    return this.disposal
+  }
+
+  private async disposeOwned(): Promise<void> {
     const leases = [...this.activeLeases.values()]
+    const evictions = [...this.evictions.values()]
     const pending = [
       ...this.agentCalls,
       ...this.creations.values(),
-      ...[...this.handles.values()].map(handle => Promise.resolve(handle)),
     ]
     for (const lease of leases) {
       lease.released = true
       lease.abort.abort(new Error('session pool is closed'))
     }
-    this.activeLeases.clear()
-    this.creations.clear()
-    this.handles.clear()
-    this.bindings.clear()
-
     const resolved = await Promise.allSettled(pending)
-    const owned = new Set<AgentHandle>()
+    await Promise.allSettled(evictions)
+    const owned = new Set(this.handles.values())
     for (const result of resolved) {
       if (result.status === 'fulfilled') owned.add(result.value)
     }
-    await Promise.allSettled([...owned].map(async (handle) => {
-      await handle.dispose()
+    const disposed = await Promise.allSettled([...owned].map(async (handle) => {
+      handle.agent.cancel({ kind: 'disposed' })
+      await handle.agent.whenIdle()
+      if (!await this.ctx.sessions.flush(handle.agent.session)) {
+        throw new Error('session persistence did not confirm the shutdown flush')
+      }
+      await this.disposeHandle(handle)
+      for (const [sessionId, cached] of this.handles) {
+        if (cached !== handle) continue
+        this.handles.delete(sessionId)
+        this.activeLeases.delete(sessionId)
+        this.bindings.delete(sessionId)
+        this.idleSince.delete(sessionId)
+      }
     }))
+    // Failed acquisitions own no handle, but a failed disposal must remain owned.
+    for (const sessionId of this.activeLeases.keys()) {
+      if (this.handles.has(sessionId)) continue
+      this.activeLeases.delete(sessionId)
+      this.bindings.delete(sessionId)
+      this.idleSince.delete(sessionId)
+    }
+    if (disposed.some(result => result.status === 'rejected')) {
+      throw new Error('session pool shutdown did not dispose all owned Agents')
+    }
   }
 
   private agentForLease(
@@ -242,7 +317,10 @@ export class SessionPool {
       }
       return cached
     }
-    if (cached !== undefined) this.handles.delete(sessionId)
+    if (cached !== undefined) {
+      this.handles.delete(sessionId)
+      this.idleSince.delete(sessionId)
+    }
 
     const pending = this.creations.get(sessionId)
     if (pending !== undefined) return pending
@@ -254,7 +332,8 @@ export class SessionPool {
       signal,
     )
       .then((handle) => {
-        if (!this.closed) this.handles.set(sessionId, handle)
+        // A late creation still belongs to this pool until shutdown disposes it.
+        this.handles.set(sessionId, handle)
         return handle
       })
       .finally(() => {
@@ -342,17 +421,22 @@ export class SessionPool {
   }
 
   private clearStaleSession(sessionId: string): void {
-    if (this.activeLeases.has(sessionId) || this.creations.has(sessionId)) return
+    if (!this.accepting) return
+    if (this.activeLeases.has(sessionId)
+      || this.creations.has(sessionId)
+      || this.evictions.has(sessionId)) return
 
     const cached = this.handles.get(sessionId)
     if (cached === undefined) {
       this.bindings.delete(sessionId)
+      this.idleSince.delete(sessionId)
       return
     }
     if (this.ctx.agents.get(SessionId(sessionId)) === cached.agent) return
 
     this.handles.delete(sessionId)
     this.bindings.delete(sessionId)
+    this.idleSince.delete(sessionId)
   }
 
   private clearUnownedBinding(sessionId: string): void {
@@ -360,6 +444,7 @@ export class SessionPool {
       this.activeLeases.has(sessionId)
       || this.creations.has(sessionId)
       || this.handles.has(sessionId)
+      || this.evictions.has(sessionId)
     ) return
     this.bindings.delete(sessionId)
   }
@@ -371,12 +456,100 @@ export class SessionPool {
   }
 
   private finalizeReleasedLease(lease: OwnedLease): void {
+    if (this.closed) return
     if (!lease.released || lease.pendingAgentCalls !== 0) return
     if (this.activeLeases.get(lease.sessionId) === lease) {
       this.activeLeases.delete(lease.sessionId)
     }
     this.clearUnownedBinding(lease.sessionId)
+    const handle = this.handles.get(lease.sessionId)
+    if (handle !== undefined && this.canEvict(lease.sessionId, handle)) {
+      this.idleSince.delete(lease.sessionId)
+      this.idleSince.set(lease.sessionId, Date.now())
+    }
+    void this.trimCache()
   }
+
+  private canEvict(sessionId: string, handle: AgentHandle): boolean {
+    return !this.activeLeases.has(sessionId)
+      && !this.creations.has(sessionId)
+      && this.ctx.agents.get(SessionId(sessionId)) === handle.agent
+      && handle.agent.status === 'idle'
+      && !handle.agent.inbox.hasPending
+  }
+
+  private async trimCache(): Promise<void> {
+    if (!this.accepting) return
+    const now = Date.now()
+    for (const [sessionId, handle] of this.handles) {
+      if (this.evictions.has(sessionId)) continue
+      this.clearStaleSession(sessionId)
+      if (!this.handles.has(sessionId)) continue
+      if (!this.canEvict(sessionId, handle)) {
+        this.idleSince.delete(sessionId)
+      } else if (!this.idleSince.has(sessionId)) {
+        this.idleSince.set(sessionId, now)
+      }
+    }
+
+    let retained = this.handles.size - this.evictions.size
+    const pending: Promise<void>[] = []
+    for (const [sessionId, since] of this.idleSince) {
+      const handle = this.handles.get(sessionId)
+      if (handle === undefined || this.evictions.has(sessionId)) continue
+      if (!this.canEvict(sessionId, handle)) continue
+      if (now - since < this.idleTimeoutMs && retained <= this.maxCachedSessions) continue
+
+      retained -= 1
+      // Defer work until the reservation is visible to acquire() and other passes.
+      const eviction = Promise.resolve()
+        .then(() => this.evictIdle(sessionId, handle))
+        .catch(() => {
+          // A failed flush/disposal keeps the handle owned for a later attempt.
+        })
+        .finally(() => {
+          this.evictions.delete(sessionId)
+          this.clearStaleSession(sessionId)
+          this.clearUnownedBinding(sessionId)
+        })
+      this.evictions.set(sessionId, eviction)
+      pending.push(eviction)
+    }
+    await Promise.allSettled(pending)
+  }
+
+  private async evictIdle(sessionId: string, handle: AgentHandle): Promise<void> {
+    if (!this.accepting || !this.canEvict(sessionId, handle)) return
+    if (!await this.ctx.sessions.flush(handle.agent.session)) return
+    // External producers can have queued work while the persistence barrier awaited.
+    if (!this.accepting || !this.canEvict(sessionId, handle)) return
+    await this.disposeHandle(handle)
+    if (this.handles.get(sessionId) === handle) {
+      this.handles.delete(sessionId)
+      this.idleSince.delete(sessionId)
+      this.bindings.delete(sessionId)
+    }
+  }
+
+  private disposeHandle(handle: AgentHandle): Promise<void> {
+    const pending = this.disposals.get(handle)
+    if (pending !== undefined) return pending
+    let disposal: Promise<void>
+    try {
+      disposal = Promise.resolve(handle.dispose())
+    } catch (error: unknown) {
+      disposal = Promise.reject(error)
+    }
+    this.disposals.set(handle, disposal)
+    return disposal
+  }
+}
+
+function positiveInteger(value: number, name: string, maximum = Number.MAX_SAFE_INTEGER): number {
+  if (!Number.isSafeInteger(value) || value < 1 || value > maximum) {
+    throw new TypeError(`session pool ${name} must be an integer from 1 through ${maximum}`)
+  }
+  return value
 }
 
 function inactiveLeaseError(sessionId: string): Error {

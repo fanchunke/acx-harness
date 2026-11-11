@@ -173,16 +173,18 @@
     - id: acx-agent-runtime
       name: '@acx/dsh-agent-runtime'
 
-    - id: acx-agent-runtime-backend-http
-      name: '@acx/dsh-agent-runtime/backend-http'
-      disabled: !!js '!process.env.ACX_BACKEND_BASE_URL'
+    - id: acx-agent-runtime-backend-grpc
+      name: '@acx/dsh-agent-runtime/backend-grpc'
+      disabled: !!js '!process.env.ACX_STUDIO_GRPC_TARGET'
       config:
-        backendBaseUrl: !!js process.env.ACX_BACKEND_BASE_URL
+        grpcTarget: !!js process.env.ACX_STUDIO_GRPC_TARGET
+        transportSecurity: !!js process.env.ACX_STUDIO_GRPC_TRANSPORT_SECURITY || 'plaintext'
 
     - id: acx-agent
       name: '@acx/dsh-agent-runtime/agent'
       config:
-        knowledgeSearchEnabled: !!js Boolean(process.env.ACX_BACKEND_BASE_URL)
+        knowledgeSearchEnabled: !!js Boolean(process.env.ACX_STUDIO_GRPC_TARGET)
+        taskSopEnabled: !!js Boolean(process.env.ACX_STUDIO_GRPC_TARGET)
 
     - id: acx-agent-http-app-startup
       name: '@acx/dsh-agent-http-app'

@@ -2,9 +2,9 @@
 
 独立的 ACX Agent Web 应用 bundle。它作为纯 patch layer 安装到官方 DSH `web` profile，复用官方浏览器 UI、RPC gateway、CLI 和 WebServer，只组合共享 Agent Runtime、ACX preset 和独立的 SQLite session persistence。
 
-该包只依赖 `@acx/dsh-agent-runtime`，不依赖 HTTP app 或 HTTP ingress，也不会挂载 `/v1/agent/turns`。因此 Web UI 与跨容器 HTTP runtime 可以分别安装、测试和发布，而 Persona、Knowledge Search 与后续 Task SOP 行为由同一份 runtime 代码承载。
+该包只依赖 `@acx/dsh-agent-runtime`，不依赖 HTTP app 或 HTTP ingress，也不会挂载 `/v1/agent/turns`。因此 Web UI 与跨容器 HTTP runtime 可以分别安装、测试和发布，而 Persona、Knowledge Search 与只读 Task SOP 行为由同一份 runtime 代码承载。当前 Web preset 未启用知识检索或 SOP，需先提供可信的 App/用户绑定。
 
-当前 Web profile 还没有可信的 tenant/app/user binding adapter，因此不挂载 ACX backend HTTP adapter。它适合独立验证 UI、preset、静态 Persona 和官方 AgentLoop；后续增加 Web binding 时应调用 runtime 的同一 setup service，不在 Web bundle 中复制知识或 SOP 实现。
+当前 Web profile 还没有可信的 tenant/app/user binding adapter，因此不挂载 ACX Studio gRPC adapter。它适合独立验证 UI、preset、静态 Persona 和官方 AgentLoop；后续增加 Web binding 时应调用 runtime 的同一 setup service，不在 Web bundle 中复制知识或 SOP 实现。
 
 ## 本地开发
 

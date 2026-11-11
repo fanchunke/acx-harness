@@ -3,6 +3,7 @@
  */
 export type SafeSseEventName =
   | 'turn.accepted'
+  | 'tool.progress'
   | 'assistant.delta'
   | 'turn.completed'
   | 'turn.failed'
@@ -42,10 +43,13 @@ export interface SafeSseWriter {
    * @param data JSON-serializable event payload.
    */
   write(event: SafeSseEventName, data: unknown): Promise<void>
+  /** Write a fixed SSE comment without adding a business event or payload. */
+  heartbeat(): Promise<void>
 }
 
 const ALLOWED_EVENTS = new Set<SafeSseEventName>([
   'turn.accepted',
+  'tool.progress',
   'assistant.delta',
   'turn.completed',
   'turn.failed',
@@ -65,56 +69,60 @@ export function createSafeSseWriter(writable: SseWritable): SafeSseWriter {
       }
 
       const frame = serializeSseFrame(event, sanitizeSseValue(data))
-      if (writable.write(frame)) {
+      await writeFrame(writable, frame)
+    },
+    heartbeat(): Promise<void> {
+      return writeFrame(writable, ': heartbeat\n\n')
+    },
+  }
+}
+
+async function writeFrame(writable: SseWritable, frame: string): Promise<void> {
+  if (writable.write(frame)) return
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+
+    const cleanup = () => {
+      writable.off('drain', resolveOnce)
+      writable.off('close', rejectClosed)
+      writable.off('error', rejectErrored)
+    }
+
+    const resolveOnce = () => {
+      if (settled) {
         return
       }
 
-      await new Promise<void>((resolve, reject) => {
-        let settled = false
+      settled = true
+      cleanup()
+      resolve()
+    }
 
-        const cleanup = () => {
-          writable.off('drain', resolveOnce)
-          writable.off('close', rejectClosed)
-          writable.off('error', rejectErrored)
-        }
+    const rejectOnce = (reason: unknown) => {
+      if (settled) {
+        return
+      }
 
-        const resolveOnce = () => {
-          if (settled) {
-            return
-          }
+      settled = true
+      cleanup()
+      reject(
+        reason instanceof Error
+          ? reason
+          : new Error(
+              reason === undefined
+                ? 'SSE writer closed before drain'
+                : 'SSE writer failed before drain',
+            ),
+      )
+    }
 
-          settled = true
-          cleanup()
-          resolve()
-        }
+    const rejectClosed = () => rejectOnce(undefined)
+    const rejectErrored = (error: unknown) => rejectOnce(error)
 
-        const rejectOnce = (reason: unknown) => {
-          if (settled) {
-            return
-          }
-
-          settled = true
-          cleanup()
-          reject(
-            reason instanceof Error
-              ? reason
-              : new Error(
-                  reason === undefined
-                    ? 'SSE writer closed before drain'
-                    : 'SSE writer failed before drain',
-                ),
-          )
-        }
-
-        const rejectClosed = () => rejectOnce(undefined)
-        const rejectErrored = (error: unknown) => rejectOnce(error)
-
-        writable.once('drain', resolveOnce)
-        writable.once('close', rejectClosed)
-        writable.once('error', rejectErrored)
-      })
-    },
-  }
+    writable.once('drain', resolveOnce)
+    writable.once('close', rejectClosed)
+    writable.once('error', rejectErrored)
+  })
 }
 
 /**

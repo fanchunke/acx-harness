@@ -6,7 +6,7 @@ ACX Harness 是构建在 DeepSeek Harness 之上的 Agentic Customer Experience 
 
 仓库只发布四个职责清晰的包：
 
-- `@acx/dsh-agent-runtime`：Agent 核心。它提供 Persona、`knowledge_search`、每 turn 后端上下文和 ACX backend HTTP adapter，并承载后续 Task SOP 执行策略。
+- `@acx/dsh-agent-runtime`：Agent 核心。它提供 Persona、`knowledge_search`、只读 Task SOP、每 turn 后端上下文和 ACX Studio gRPC adapter。
 - `@acx/dsh-agent-http-ingress`：跨容器 HTTP/SSE 入口。它负责服务鉴权、session identity、并发与 turn 生命周期，不实现 Agent 行为。
 - `@acx/dsh-agent-http-app`：可单独运行的 HTTP profile bundle。
 - `@acx/dsh-agent-web-app`：可单独运行的官方 DSH Web profile bundle。
@@ -19,15 +19,21 @@ ACX Harness 是构建在 DeepSeek Harness 之上的 Agentic Customer Experience 
 @acx/dsh-agent-web-app ─────────────> @acx/dsh-agent-runtime
 ```
 
-一个 npm 包可以暴露多个 Cordis 插件入口。Agent Runtime 通过 `./agent`、`./backend-http`、`./preset-root` 和 `./invariant` 提供组合点，不再把定义、provider 和 tool 机械拆成多个发布包。HTTP 与 Web 不互相依赖，也不复制 Agent 代码。
+一个 npm 包可以暴露多个 Cordis 插件入口。Agent Runtime 通过 `./agent`、`./backend-grpc`、`./preset-root` 和 `./invariant` 提供组合点，不再把定义、provider 和 tool 机械拆成多个发布包。HTTP 与 Web 不互相依赖，也不复制 Agent 代码。
 
 ## Agent 语义
 
-当前 HTTP 路径会在每个用户 turn 的第一个 `agent/pre-step` 从 ACX backend 读取 App、Persona 和知识范围；同一个 turn 内使用固定结果，下一个 turn 重新读取，所以这些后台修改会在下一轮生效。Task SOP catalog 的后端读取尚未接入。
+当前 HTTP ingress 在用户消息被认领时绑定精确 turn；runtime 在首个模型请求前的 `system-prompt/assemble` 中通过 ACX Studio 原生 gRPC 读取 App、Persona 和知识范围，并注入动态 Persona。同一个 turn 内使用固定结果，下一个 turn 重新读取。Task SOP catalog 的后端读取尚未接入。
 
-当前可用于模型回答的是静态 fallback Persona 与 `knowledge_search`；backend Persona 已进入 turn context，但在具备可持久重建的模型输入机制前不会替换 fallback Persona。Task SOP 目前只有领域类型，backend 尚返回空 catalog，激活工具、instructions 注入和 action tool 门控仍是下一阶段实现。其目标语义不是 DAG：激活后在下一次模型 step 注入 SOP instructions，并只开放该 SOP 允许的 action tools。所有 step 始终由官方 DSH AgentLoop 驱动。
+启用知识能力时，`knowledge_search` 登记本轮稳定引用，`finalize_response` 校验模型已见的证据、正文引用和回答类型。HTTP 在最终工具成功、会话 flush 完成后发布完整答案、引用和 usage；不直接发布模型原始 chunk。动态 Persona、最终回答和部分生命周期代码已补齐，运行测试与真实联调尚未执行。
+
+只读 Task SOP 已实现发现、激活、切换和退出：成功工具结果提交后，在下一次模型请求注入 instructions，收紧知识范围并限制为五个只读工具。新 turn 重新校验选择，切换要求重新获取知识证据；所有 step 仍由官方 DSH AgentLoop 驱动。现有 gRPC backend 仍返回空 catalog，真实任务数据、适用条件和业务 action 尚未接入，详见 [Task SOP 边界](docs/task-sop.md)。
 
 当前不包含 FAQ 路由。外部业务 action 必须通过受控、强类型的 backend operation 或已安装插件执行；runtime 不执行后端保存的任意代码。
+
+## 当前开发范围
+
+目标是逐步以 TS runtime 替代 Python chat agent 的整体编排，迁移期间保留旧系统。当前只开发本仓库的 TS runtime、ingress 和 bundle，不修改原始 Go 项目或 `acx-protos`。先完善 App Persona、知识检索、带引用的最终回答和只读 SOP；Go 调用与产品适配需求留到后续评估。FAQ、真实 Task catalog/action 与转人工仍是后续能力。
 
 ## 开发
 
@@ -45,6 +51,13 @@ pnpm build
 pnpm check:package
 ```
 
+更新 ACX protobuf 后，使用同一份 `acx-protos` 源重新生成 runtime 内部的强类型 client：
+
+```sh
+ACX_PROTOS_DIR=/path/to/acx-protos \
+  pnpm --filter @acx/dsh-agent-runtime generate:grpc
+```
+
 ## 跨容器 HTTP runtime
 
 构建并启动示例：
@@ -52,12 +65,13 @@ pnpm check:package
 ```sh
 docker build -t acx-harness/agent-http:0.1.0 .
 
-export ACX_BACKEND_BASE_URL=http://go-control-plane:8080
+export ACX_STUDIO_GRPC_TARGET=go-control-plane:9800
+export ACX_STUDIO_GRPC_TRANSPORT_SECURITY=plaintext
 export DEEPSEEK_API_KEY=your-key
 docker compose -f deploy/docker-compose.example.yml up
 ```
 
-Go facade 使用 `Authorization: Bearer <ACX_AGENT_HTTP_TOKEN>` 调用 TS ingress，并通过独立 header 传递当前用户的短期 ACX JWT：
+当前 TS HTTP 协议要求调用方使用 `Authorization: Bearer <ACX_AGENT_HTTP_TOKEN>`，并通过独立 header 传递后端接受的短期 ACX JWT。Go 消费端尚未接入，示例中的 Go 服务仅表示既有 gRPC 后端；调用适配、WebSDK/channel 身份桥接与多轮迁移留到后续评估。
 
 ```text
 X-ACX-Delegated-Authorization: Bearer <current ACX JWT>

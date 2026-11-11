@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "source": {
+    "repository": "acx-protos",
+    "commit": "4ffe6da70d871529ee8d09f5e7efb8ea9275c5f0",
+    "inputSha256": "d357c859e40105ef9391efec6c9c7db27b5b4fe4e535c42d914c798be8086322"
+  },
+  "tools": {
+    "buf": "1.61.0",
+    "tsProto": "2.12.1"
+  },
+  "templateSha256": "9ddae94733e591014c6c7319c39410cb53d23f40b2114b755872caa713654e0f",
+  "outputs": {
+    "buf/validate/validate.ts": "2ee10eb21b0826544f16576c9cb0804db1a8bfc04f75437ce7603e7bfdf8463e",
+    "google/api/field_behavior.ts": "196cc577915b22afa21166301a8889d08cdaa1ab20986a1f99a8e2127ba10537",
+    "google/protobuf/descriptor.ts": "06bd7e53ab61c55a43abfcd47088abc09fdfd2b6804ede868707a832bb0bb3f5",
+    "google/protobuf/duration.ts": "dbff1568bc3eacd6b49e64bfbce6fc2f8c2afc9c22f4cdd7d67f5b6ef4dcae24",
+    "google/protobuf/field_mask.ts": "1d302db4edfec34fef8a3aa3571ad1e5d3f171dd9ee54be6e8763735d0ef52ee",
+    "google/protobuf/struct.ts": "e2272d62290a84f9fb79c724754654d12c63e2044f72694fc669bc2380a101ca",
+    "google/protobuf/timestamp.ts": "e37a6271817d73b8a0343f5f166926aaacc5d1b91066f99fbdac53d6bc6d4ac9",
+    "laiye/acx/studio/v1/app.ts": "f824a8cfd5713a1aacdef2682b61c023b78af408e3dfec34a799c6cfae6a5b9a",
+    "laiye/acx/studio/v1/app_service.ts": "5b068b05b419ac301acc79a98dd595d2bc77a4f5674a5a386228c167ef584042",
+    "laiye/acx/studio/v1/chat_strategy.ts": "629d7a4bd119b24b0b8ae4cdc0917d9f3302b2cb1f47e05951fd4f034df5f67b",
+    "laiye/acx/studio/v1/knowledge_base.ts": "d29bd3f5424705e7f78c0da92f160a48f2cb20c92fc9992b2ace773f129fe379",
+    "laiye/acx/studio/v1/knowledge_base_service.ts": "1f326a302140cd401c3455a68a2ba90e3bba0de777441d4050efa6e855aa7b08",
+    "laiye/acx/studio/v1/persona.ts": "97357e90ab1626ae9469898f112764efd1a2b79e2831b0c773435faaab8bfb6e",
+    "laiye/acx/studio/v1/persona_service.ts": "e45be30055a085beb280712a1f29ed12e04be102070b9f4f470cc3f74b35008e",
+    "laiye/acx/studio/v1/tag.ts": "d9cdf54de88ca0ca50afabaa1d6ba035e17719b9718b3ef255db557561078476"
+  }
+}

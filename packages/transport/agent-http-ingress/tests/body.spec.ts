@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { readJsonRequestBody } from '../src/body.js'
 
@@ -183,6 +183,135 @@ describe('readJsonRequestBody', () => {
       code: 'invalid_json',
     })
   })
+})
+
+describe('request body read deadline and cancellation', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('bounds a stalled body with the default deadline without waiting for return', async () => {
+    vi.useFakeTimers()
+    const next = vi.fn(() => new Promise<IteratorResult<string>>(() => {}))
+    const close = vi.fn(() => new Promise<IteratorResult<string>>(() => {}))
+    const body = readJsonRequestBody({
+      headers: { 'content-type': 'application/json' },
+      [Symbol.asyncIterator]: () => ({ next, return: close }),
+    }, { maxBytes: 64 })
+    const rejected = expect(body).rejects.toMatchObject({ status: 408, code: 'body_timeout' })
+
+    await vi.advanceTimersByTimeAsync(9_999)
+    expect(close).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    await rejected
+    expect(next).toHaveBeenCalledOnce()
+    expect(close).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('does not extend the total deadline when partial chunks keep arriving', async () => {
+    vi.useFakeTimers()
+    let deliver: ((value: IteratorResult<string>) => void) | undefined
+    const next = vi.fn(() => new Promise<IteratorResult<string>>((resolve) => { deliver = resolve }))
+    const close = vi.fn(async (): Promise<IteratorResult<string>> => ({ done: true, value: undefined }))
+    const body = readJsonRequestBody({
+      headers: { 'content-type': 'application/json' },
+      [Symbol.asyncIterator]: () => ({ next, return: close }),
+    }, { maxBytes: 64, timeoutMs: 100 })
+    const rejected = expect(body).rejects.toMatchObject({ status: 408, code: 'body_timeout' })
+
+    await vi.advanceTimersByTimeAsync(40)
+    deliver?.({ done: false, value: '{' })
+    await vi.advanceTimersByTimeAsync(40)
+    deliver?.({ done: false, value: '"message":' })
+    await vi.advanceTimersByTimeAsync(20)
+    await rejected
+    expect(next).toHaveBeenCalledTimes(3)
+    expect(close).toHaveBeenCalledOnce()
+    // A late chunk can settle the pending next(), but cannot restart reading.
+    deliver?.({ done: false, value: '"late"}' })
+    await Promise.resolve()
+    expect(next).toHaveBeenCalledTimes(3)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('rejects pre-cancelled reads before creating an iterator', async () => {
+    vi.useFakeTimers()
+    const abort = new AbortController()
+    const reason = new Error('connection closed')
+    abort.abort(reason)
+    const iterator = vi.fn(async function* () { yield '{}' })
+
+    await expect(readJsonRequestBody({
+      headers: { 'content-type': 'application/json' },
+      [Symbol.asyncIterator]: iterator,
+    }, { maxBytes: 64, signal: abort.signal })).rejects.toBe(reason)
+    expect(iterator).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('cancels an in-flight read and removes its deadline and abort listener', async () => {
+    vi.useFakeTimers()
+    const abort = new AbortController()
+    const add = vi.spyOn(abort.signal, 'addEventListener')
+    const remove = vi.spyOn(abort.signal, 'removeEventListener')
+    const reason = new Error('connection closed')
+    const close = vi.fn(async (): Promise<IteratorResult<string>> => ({ done: true, value: undefined }))
+    const body = readJsonRequestBody({
+      headers: { 'content-type': 'application/json' },
+      [Symbol.asyncIterator]: () => ({
+        next: () => new Promise<IteratorResult<string>>(() => {}),
+        return: close,
+      }),
+    }, { maxBytes: 64, signal: abort.signal })
+    const rejected = expect(body).rejects.toBe(reason)
+
+    abort.abort(reason)
+    await rejected
+    expect(close).toHaveBeenCalledOnce()
+    expect(remove).toHaveBeenCalledWith('abort', add.mock.calls[0]?.[1])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each(['{}', '{', 'x'.repeat(65)])('cleans up after completed or invalid input %j', async (input) => {
+    vi.useFakeTimers()
+    const abort = new AbortController()
+    const add = vi.spyOn(abort.signal, 'addEventListener')
+    const remove = vi.spyOn(abort.signal, 'removeEventListener')
+    const body = readJsonRequestBody(createRequest(
+      { 'content-type': 'application/json' }, [input],
+    ), { maxBytes: 64, signal: abort.signal })
+
+    if (input === '{}') await expect(body).resolves.toEqual({})
+    else await expect(body).rejects.toMatchObject({ name: 'JsonBodyError' })
+
+    expect(remove).toHaveBeenCalledWith('abort', add.mock.calls[0]?.[1])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('preserves the read error when iterator cleanup rejects', async () => {
+    vi.useFakeTimers()
+    const readError = new Error('read failed')
+    const close = vi.fn(async () => { throw new Error('cleanup failed') })
+    await expect(readJsonRequestBody({
+      headers: { 'content-type': 'application/json' },
+      [Symbol.asyncIterator]: () => ({
+        next: async () => { throw readError },
+        return: close,
+      }),
+    }, { maxBytes: 64 })).rejects.toBe(readError)
+    expect(close).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each([0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648])(
+    'rejects invalid timeout %s', async (timeoutMs) => {
+      await expect(readJsonRequestBody(createRequest(
+        { 'content-type': 'application/json' }, ['{}'],
+      ), { maxBytes: 64, timeoutMs })).rejects.toThrow(RangeError)
+    },
+  )
 })
 
 function createRequest(

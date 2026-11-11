@@ -3,6 +3,12 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentSetup, AgentSetupCommit } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-system-prompt'
+import {
+  ACX_CUSTOMER_SUPPORT_PERSONA,
+  ACX_CUSTOMER_SUPPORT_SECTION,
+  renderPersona,
+} from './persona.js'
 import {
   KnowledgeError,
   type AcxAgentBackend,
@@ -102,10 +108,20 @@ declare module '@deepseek-ai/cordis' {
 const EMPTY_USER_METADATA: AcxUserMetadata = Object.freeze({})
 const EMPTY_CHUNKS: readonly KnowledgeChunk[] = Object.freeze([])
 
+interface TurnResolution {
+  readonly turn: number
+  readonly controller: AbortController
+  readonly promise: Promise<AcxActiveTurn>
+}
+
+const PERSONA_VARIABLE = 'acx_persona'
+
 /** Single-backend ACX Agent runtime shared by HTTP and Web hosts. */
 export class AcxAgentRuntime extends Service {
   private setupProvider: AcxAgentRuntimeSetupProvider | undefined
   private readonly turnInputs = new WeakMap<Agent, Map<number, AcxAgentRuntimeTurnInput>>()
+  private readonly boundTurns = new WeakMap<Agent, number>()
+  private readonly resolutions = new WeakMap<Agent, TurnResolution>()
   private readonly activeTurns = new WeakMap<Agent, AcxActiveTurn>()
   private readonly sessionAgents = new WeakMap<Agent['session'], Agent>()
 
@@ -120,10 +136,7 @@ export class AcxAgentRuntime extends Service {
       if (event.type !== 'turn/end') return
       const agent = this.sessionAgents.get(session)
       if (agent === undefined) return
-      this.clearTurnInput(agent, event.data.turn)
-      if (this.activeTurns.get(agent)?.turn === event.data.turn) {
-        this.activeTurns.delete(agent)
-      }
+      this.clearTurn(agent, event.data.turn)
     })
   }
 
@@ -171,8 +184,11 @@ export class AcxAgentRuntime extends Service {
     if (inputs.has(turn)) {
       throw new Error(`acx-agent-runtime: turn ${turn} already has bound ingress input`)
     }
+    const previousTurn = this.boundTurns.get(agent)
+    if (previousTurn !== undefined && previousTurn !== turn) this.clearTurn(agent, previousTurn)
     inputs.set(turn, frozen)
     this.turnInputs.set(agent, inputs)
+    this.boundTurns.set(agent, turn)
     this.sessionAgents.set(agent.session, agent)
 
     let active = true
@@ -180,8 +196,7 @@ export class AcxAgentRuntime extends Service {
       if (!active) return
       active = false
       if (inputs.get(turn) !== frozen) return
-      inputs.delete(turn)
-      if (inputs.size === 0) this.turnInputs.delete(agent)
+      this.clearTurn(agent, turn)
     }
   }
 
@@ -189,31 +204,38 @@ export class AcxAgentRuntime extends Service {
   public createSetup(input: AcxAgentRuntimeSetupInput): AgentSetup {
     const binding = freezeBinding(input.binding)
     return async (agentCtx) => {
-      agentCtx.on('agent/pre-step', async ({ agent, turn, signal }, next) => {
-        if (this.activeTurns.get(agent)?.turn !== turn) {
-          const turnInput = this.takeTurnInput(agent, turn)
-          const userMetadata = turnInput?.userMetadata ?? EMPTY_USER_METADATA
-          const access = turnInput?.access
-          const backend = this.ctx.get(ACX_AGENT_BACKEND_SERVICE)
-          const context = backend === undefined
-            ? undefined
-            : await backend.resolveTurnContext(
-                binding,
-                Object.freeze({
-                  userMetadata,
-                  ...(access === undefined ? {} : { access }),
-                }),
-                signal,
-              )
-          this.sessionAgents.set(agent.session, agent)
-          this.activeTurns.set(agent, Object.freeze({
-            turn,
-            binding,
-            context,
-            userMetadata,
-            ...(access === undefined ? {} : { access }),
-          }))
+      agentCtx.on('system-prompt/assemble', async (_assembly, context, next) => {
+        const { agent, signal } = context
+        // Diagnostics have no turn signal; they must neither fetch configuration
+        // nor use an active request's delegated authorization.
+        if (agent === undefined || signal === undefined || agent.status !== 'running') return next()
+        const turn = this.boundTurns.get(agent)
+        if (turn === undefined) return next()
+
+        const active = await this.resolveTurn(agentCtx, agent, binding, turn, signal)
+        const assembly = await next()
+        signal.throwIfAborted()
+        if (this.activeTurns.get(agent) !== active) throw inactiveTurnError()
+        const persona = active.context?.persona
+        if (persona === undefined) return assembly
+        if (!assembly.sections.some(section => section.name === ACX_CUSTOMER_SUPPORT_SECTION)) {
+          throw new Error('acx-agent-runtime: dynamic Persona requires the ACX Agent contribution')
         }
+        // DSH interpolates section templates once. Put backend-authored prose in
+        // a variable so literal {{...}} in an App Persona is not interpreted.
+        return {
+          ...assembly,
+          sections: assembly.sections.map(section => section.name === ACX_CUSTOMER_SUPPORT_SECTION
+            ? { ...section, text: `{{${PERSONA_VARIABLE}}}` }
+            : section),
+          variables: {
+            ...assembly.variables,
+            [PERSONA_VARIABLE]: renderPersona(persona) || ACX_CUSTOMER_SUPPORT_PERSONA,
+          },
+        }
+      })
+      agentCtx.on('agent/pre-step', async ({ agent, turn, signal }, next) => {
+        await this.resolveTurn(agentCtx, agent, binding, turn, signal)
         return next()
       })
       return this.setupProvider?.setup(agentCtx, input)
@@ -256,12 +278,59 @@ export class AcxAgentRuntime extends Service {
     return chunks
   }
 
-  private takeTurnInput(agent: Agent, turn: number): AcxAgentRuntimeTurnInput | undefined {
-    const inputs = this.turnInputs.get(agent)
-    const input = inputs?.get(turn)
-    if (input === undefined) return undefined
-    this.clearTurnInput(agent, turn)
-    return input
+  private resolveTurn(
+    agentCtx: Context,
+    agent: Agent,
+    binding: AcxAppBinding,
+    turn: number,
+    signal: AbortSignal,
+  ): Promise<AcxActiveTurn> {
+    signal.throwIfAborted()
+    const active = this.activeTurns.get(agent)
+    if (active?.turn === turn) return Promise.resolve(active)
+    const existing = this.resolutions.get(agent)
+    if (existing?.turn === turn) return existing.promise
+    if (existing !== undefined) this.clearTurn(agent, existing.turn)
+
+    const turnInput = this.turnInputs.get(agent)?.get(turn)
+    const backend = agentCtx.get(ACX_AGENT_BACKEND_SERVICE)
+    if (backend !== undefined && turnInput === undefined) {
+      throw new Error('acx-agent-runtime: backend resolution requires a bound ACX turn')
+    }
+    const controller = new AbortController()
+    const forwardAbort = (): void => controller.abort(signal.reason)
+    signal.addEventListener('abort', forwardAbort, { once: true })
+    const resolution: TurnResolution = {
+      turn,
+      controller,
+      promise: Promise.resolve().then(async () => {
+        controller.signal.throwIfAborted()
+        const userMetadata = turnInput?.userMetadata ?? EMPTY_USER_METADATA
+        const access = turnInput?.access
+        const context = backend === undefined
+          ? undefined
+          : await backend.resolveTurnContext(binding, Object.freeze({
+              userMetadata,
+              ...(access === undefined ? {} : { access }),
+            }), controller.signal)
+        controller.signal.throwIfAborted()
+        if (this.resolutions.get(agent) !== resolution || agent.status !== 'running') {
+          throw inactiveTurnError()
+        }
+        const resolved = Object.freeze({
+          turn,
+          binding,
+          context,
+          userMetadata,
+          ...(access === undefined ? {} : { access }),
+        })
+        this.sessionAgents.set(agent.session, agent)
+        this.activeTurns.set(agent, resolved)
+        return resolved
+      }).finally(() => signal.removeEventListener('abort', forwardAbort)),
+    }
+    this.resolutions.set(agent, resolution)
+    return resolution.promise
   }
 
   private clearTurnInput(agent: Agent, turn: number): void {
@@ -271,13 +340,32 @@ export class AcxAgentRuntime extends Service {
     if (inputs.size === 0) this.turnInputs.delete(agent)
   }
 
+  private clearTurn(agent: Agent, turn: number): void {
+    this.clearTurnInput(agent, turn)
+    if (this.boundTurns.get(agent) === turn) this.boundTurns.delete(agent)
+    if (this.activeTurns.get(agent)?.turn === turn) this.activeTurns.delete(agent)
+    const resolution = this.resolutions.get(agent)
+    if (resolution?.turn === turn) {
+      this.resolutions.delete(agent)
+      resolution.controller.abort(inactiveTurnError())
+    }
+  }
+
   private clearAgent(agent: Agent): void {
     this.turnInputs.delete(agent)
+    this.boundTurns.delete(agent)
     this.activeTurns.delete(agent)
+    const resolution = this.resolutions.get(agent)
+    this.resolutions.delete(agent)
+    resolution?.controller.abort(inactiveTurnError())
     if (this.sessionAgents.get(agent.session) === agent) {
       this.sessionAgents.delete(agent.session)
     }
   }
+}
+
+function inactiveTurnError(): DOMException {
+  return new DOMException('ACX turn is no longer active', 'AbortError')
 }
 
 function freezeBinding(binding: AcxAppBinding): AcxAppBinding {
@@ -303,3 +391,7 @@ function freezeTurnInput(input: AcxAgentRuntimeTurnInput): AcxAgentRuntimeTurnIn
 export function apply(ctx: Context): void {
   new AcxAgentRuntime(ctx)
 }
+
+export { TurnEvidenceRegistry } from './evidence.js'
+export { buildTurnResult, parseTurnResult, presentAnswer } from './response.js'
+export type { AcxTurnResult, AcxCitation, AcxTokenUsage } from './response.js'

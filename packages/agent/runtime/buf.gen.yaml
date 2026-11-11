@@ -1,0 +1,19 @@
+version: v2
+clean: true
+plugins:
+  - local: protoc-gen-ts_proto
+    out: src/generated
+    types:
+      - laiye.acx.studio.v1.AppService.GetApp
+      - laiye.acx.studio.v1.PersonaService.GetPersona
+      - laiye.acx.studio.v1.KnowledgeBaseService.ListDatasets
+      - laiye.acx.studio.v1.KnowledgeBaseService.RetrieveChunks
+    opt:
+      - outputServices=grpc-js
+      - importSuffix=.js
+      - forceLong=string
+      - useExactTypes=true
+      - esModuleInterop=true
+      - outputJsonMethods=false
+      - outputPartialMethods=false
+      - comments=false
