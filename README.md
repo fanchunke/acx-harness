@@ -121,5 +121,3 @@ pnpm release
 ```
 
 完整流程见 [docs/releasing.md](docs/releasing.md)，架构与生命周期见 [docs/architecture.md](docs/architecture.md)。
-
-[![Powered by DartNode](https://dartnode.com/branding/DN-Open-Source-sm.png)](https://dartnode.com "Powered by DartNode - Free VPS for Open Source")
